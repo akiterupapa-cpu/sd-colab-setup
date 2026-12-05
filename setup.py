@@ -7,9 +7,11 @@
 # 置き場所: https://github.com/akiterupapa-cpu/sd-colab-setup
 # 呼び出し元: ノートブックの1セル目（notebook_cell.py 参照）
 # ============================================================
-SETUP_VERSION = '2026-10-22a'
+SETUP_VERSION = '2026-12-05a'
 
 import os, re, shutil, threading, json, subprocess, time
+
+_T0 = time.time()   # ★区切りごとの所要時間を出すための起点（2026-12-05a）
 
 # ★これを消してはいけない（2026-08-19c で復活させた）
 #   Colab は MPLBACKEND に 'module://matplotlib_inline.backend_inline' を入れており、
@@ -126,6 +128,28 @@ elif _gpu.returncode != 0:
     _first = _gpu_out.strip().splitlines()[0] if _gpu_out.strip() else '（出力なし）'
     print(f'⚠️ nvidia-smi が一時的に応答しませんでした（{_first}）')
     print('   GPU自体は使える可能性が高いので、このまま続行します')
+
+# ★GPUの種類を出す（2026-12-05a）
+#   ノートブックで L4 を選んでいても、空きが無い・コンピューティングユニットが
+#   無い等で T4 につながることがある。コードからGPUは変えられないので、
+#   最初に種類を見せ、T4 なら変え方を出す（止めはしない＝T4でも生成はできる）。
+try:
+    _gname = subprocess.run('nvidia-smi --query-gpu=name --format=csv,noheader',
+                            shell=True, capture_output=True, text=True, timeout=30).stdout.strip()
+except Exception:
+    _gname = ''
+if _gname:
+    print(f'GPU：{_gname}')
+    if 'T4' in _gname:
+        print('-' * 54)
+        print('  ⚠️ いまは T4 で起動しています（L4 より遅く、落ちやすい）')
+        print('  L4 にするには：')
+        print('   1. 「ランタイム」→「ランタイムのタイプを変更」→ L4 → 保存')
+        print('   2. このセルをもう一度実行')
+        print('  ※L4 を選んでいても T4 になる時は、L4 の空きが無いか、')
+        print('    コンピューティングユニットが残っていません（Colabの画面右上で確認）')
+        print('  このまま T4 で続けても使えます')
+        print('-' * 54)
 
 # ===== ドライブのマウント =====
 try:
@@ -468,6 +492,7 @@ print("※このセルは動かしたままにしてください。止めると�
 # ★「-u」と PYTHONUNBUFFERED の両方が必要。
 #   どちらか欠けると出力が溜め込まれ、gradioのアドレスが画面に出てこない
 #   （2026-08-19b：アドレスが表示されないという報告を受けて修正）
+_T_LAUNCH = time.time()
 _launch_cmd = (f'{VENV_PYTHON} -u launch.py --share --enable-insecure-extension-access '
                f'--disable-safe-unpickle --no-half-vae --skip-install')
 _p = subprocess.Popen(_launch_cmd, shell=True, cwd=WEBUI_DIR, text=True, bufsize=1,
@@ -481,6 +506,92 @@ _PROGRESS_RE = re.compile(r'\d+%\|')
 _IMPORTANT_RE = re.compile(r'(Error|error|ERROR|Traceback|Exception|Errno|gradio\.live|\[監視\])')
 _MAX_LINES = 3000
 _shown = False
+_backup_url = None
+_marks = {}                 # 区切りの時刻：weights=モデル読込開始 / local=本体起動 / model=モデル読込完了
+_local_seen = threading.Event()
+_local_port = [7860]
+
+
+def _fmt_min(sec):
+    sec = max(0, int(sec))
+    return f'{sec // 60}分{sec % 60:02d}秒'
+
+
+def _print_timing(why):
+    """★区切りごとの所要時間（2026-12-05a）。遅い時に「どこが遅いか」をすぐ分けるため。
+    準備＝Python・部品を入れる所／読み込み＝拡張機能など／モデル＝絵のモデルをドライブから読む所"""
+    try:
+        parts = [f'準備 {_fmt_min(_T_LAUNCH - _T0)}']
+        if 'weights' in _marks:
+            parts.append(f'拡張機能など {_fmt_min(_marks["weights"] - _T_LAUNCH)}')
+            if 'model' in _marks:
+                parts.append(f'モデル {_fmt_min(_marks["model"] - _marks["weights"])}')
+        parts.append(f'合計 {_fmt_min(time.time() - _T0)}')
+        line = '  /  '.join(parts)
+        print(f'[時間] {why}：{line}', flush=True)
+        jst = time.strftime('%m/%d %H:%M', time.gmtime(time.time() + 9 * 3600))
+        with open(SESSION_LOG, 'a', encoding='utf-8') as _lf:
+            _lf.write(f'{jst}  [時間] {why}：{line}\n')
+    except Exception:
+        pass
+
+
+def _show_link(url, label):
+    print('\n' + '=' * 54)
+    print(f'  ★ Stable Diffusion はこちらから開いてください{label}')
+    print(f'  {url}')
+    print('=' * 54 + '\n', flush=True)
+
+
+_BACKUP_WAIT = 180   # 本体が起動してから、gradio.live のリンクをこの秒数だけ待つ
+
+
+def _backup_tunnel():
+    """★予備のリンク（2026-12-05a）。
+    2026-12-04：本体は起動済み（Running on local URL）なのに gradio.live のリンクだけが
+    18分出ず、エラーも出ないまま止まった。gradio の共有リンク作成は待ち時間の上限が無く、
+    つながらないと黙って待ち続ける。本体はその間も動いているので、別会社のサービス
+    （Cloudflare）で外から開ける道を作る。gradio のリンクが後から出ても害は無い。"""
+    global _backup_url
+    _ev = _local_seen
+    _ev.wait()
+    _deadline = time.time() + _BACKUP_WAIT
+    while time.time() < _deadline:
+        if _shown or _local_seen is not _ev:   # 見つかった／セルが実行し直された
+            return
+        time.sleep(5)
+    if _shown or _local_seen is not _ev:
+        return
+    print(f'\n⚠️ {_BACKUP_WAIT // 60}分待っても gradio.live のリンクが出ないので、予備のリンクを作ります（1分ほど）…', flush=True)
+    _bin = '/content/cloudflared'
+    if not os.path.exists(_bin):
+        _r = subprocess.run(
+            f'curl -sfL -o {_bin} https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64'
+            f' && chmod +x {_bin}', shell=True, capture_output=True, text=True)
+        if _r.returncode != 0 or not os.path.exists(_bin):
+            print('⚠️ 予備のリンク用の道具を取得できませんでした。セルを止めて、もう一度実行してください。', flush=True)
+            return
+    try:
+        _cp = subprocess.Popen([_bin, 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{_local_port[0]}'],
+                               text=True, bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except Exception as e:
+        print(f'⚠️ 予備のリンクを作れませんでした（{e}）', flush=True)
+        return
+    globals()['_cloudflared_proc'] = _cp
+    _t_start = time.time()
+    for _l in _cp.stdout:
+        _m = re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', _l)
+        if _m and _backup_url is None:
+            _backup_url = _m.group(0)
+            _show_link(_backup_url, '（予備のリンク）')
+            _print_timing('予備のリンクが出るまで')
+            # 以降の出力は読み捨てる（止めるとパイプが詰まってトンネルが止まる）
+        elif _backup_url is None and time.time() - _t_start > 120:
+            print('⚠️ 予備のリンクも作れませんでした。セルを止めて、もう一度実行してください。', flush=True)
+            _t_start = float('inf')
+
+
+threading.Thread(target=_backup_tunnel, daemon=True).start()
 _printed = 0
 _skipped = 0
 for _raw in _p.stdout:
@@ -496,20 +607,33 @@ for _raw in _p.stdout:
         continue
     print(_line, end='' if _line.endswith('\n') else '\n')
     _printed += 1
+    # ★区切りの記録（行の中身は WebUI 1.10 の表示に合わせている）
+    if 'weights' not in _marks and _line.startswith('Loading weights'):
+        _marks['weights'] = time.time()
+    if not _local_seen.is_set() and 'Running on local URL' in _line:
+        _mp = re.search(r':(\d+)\s*$', _line.strip())
+        if _mp:
+            _local_port[0] = int(_mp.group(1))
+        _marks['local'] = time.time()
+        _local_seen.set()
+    if 'model' not in _marks and _line.startswith('Model loaded in'):
+        _marks['model'] = time.time()
+        _print_timing('モデルの読み込みまで')
     if 'gradio.live' in _line and not _shown:
         _url = [w for w in _line.split() if 'gradio.live' in w]
         if _url:
             _shown = True
-            print('\n' + '=' * 54)
-            print('  ★ Stable Diffusion はこちらから開いてください')
-            print(f'  {_url[0].rstrip(chr(34) + chr(39) + ",")}')
-            print('=' * 54 + '\n')
+            _show_link(_url[0].rstrip(chr(34) + chr(39) + ","), '')
+            _print_timing('リンクが出るまで')
 _p.wait()
 
 # ★リンクが出ないまま終わった＝失敗。黙って終わらせず、何が起きたかを必ず出す
 #   （2026-08-19c：エラーが出ているのに「アドレスが出ない」としか分からず、
 #     原因の切り分けに何往復もしたため追加）
-if not _shown:
+_cp = globals().get('_cloudflared_proc')
+if _cp is not None and _cp.poll() is None:
+    _cp.terminate()   # 本体が止まったら予備のリンクも閉じる
+if not _shown and _backup_url is None:
     print('\n' + '=' * 54)
     print('  ⚠️ アドレスが出ないまま終了しました')
     print('=' * 54)
