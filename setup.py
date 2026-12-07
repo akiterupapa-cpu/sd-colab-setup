@@ -7,7 +7,7 @@
 # 置き場所: https://github.com/akiterupapa-cpu/sd-colab-setup
 # 呼び出し元: ノートブックの1セル目（notebook_cell.py 参照）
 # ============================================================
-SETUP_VERSION = '2026-12-05a'
+SETUP_VERSION = '2026-12-07a'
 
 import os, re, shutil, threading, json, subprocess, time
 
@@ -51,6 +51,34 @@ def sh(cmd, cwd=None, quiet=False):
 
 
 
+def _count_new_images(since):
+    """この起動（since 以降）に保存された画像の枚数。数えられない時は None。
+    ★保存先は人によって設定で変えている（2026-07-06：既定の場所だと思い込んで空振りした）。
+      config.json の outdir_txt2img_samples を先に見て、無ければ既定の場所を見る。
+      日付ごとのフォルダがある時は、いちばん新しいフォルダだけ見る（ドライブを全部なめると重い）。"""
+    base = os.path.join(WEBUI_DIR, 'outputs', 'txt2img-images')
+    try:
+        with open(os.path.join(WEBUI_DIR, 'config.json'), encoding='utf-8') as _cf:
+            _o = (json.load(_cf).get('outdir_txt2img_samples') or '').strip()
+        if _o:
+            base = _o if os.path.isabs(_o) else os.path.join(WEBUI_DIR, _o)
+    except Exception:
+        pass
+    if not os.path.isdir(base):
+        return None
+    dirs = [base]
+    subs = sorted(e.name for e in os.scandir(base) if e.is_dir())
+    if subs:
+        dirs.append(os.path.join(base, subs[-1]))
+    n = 0
+    for d in dirs:
+        for e in os.scandir(d):
+            if e.is_file() and e.name.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')) \
+                    and e.stat().st_mtime >= since:
+                n += 1
+    return n
+
+
 def _start_resource_watch(interval=60):
     """60秒ごとに RAM・ローカルディスク・ドライブの生死を1行で出す。
 
@@ -84,7 +112,16 @@ def _start_resource_watch(interval=60):
                 #   バラバラならブラウザ側の偶発的な切断と判別できる（2026-08-27a）
                 el = int(time.time() - _t0)
                 elapsed = f'{el // 3600}時間{el % 3600 // 60:02d}分' if el >= 3600 else f'{el // 60}分'
-                line = (f'起動から{elapsed}  RAM {used:.1f}/{total:.1f}GB({pct:.0f}%)  '
+                # ★2026-12-07a：この起動で作った画像の枚数も残す。止まった時に
+                #   「何枚目で・起動から何分で」止まったかが記録だけで分かる。
+                imgs = ''
+                try:
+                    _n = _count_new_images(_t0)
+                    if _n is not None:
+                        imgs = f'  この起動で画像{_n}枚'
+                except Exception:
+                    pass
+                line = (f'起動から{elapsed}{imgs}  RAM {used:.1f}/{total:.1f}GB({pct:.0f}%)  '
                         f'ローカル空き {local_free:.1f}GB  ドライブ {drive}{warn}')
                 print(f'[監視] {line}', flush=True)
                 # ★ドライブにも残す。セッションが死ぬと画面の出力ごと消えてしまい、
@@ -140,6 +177,14 @@ except Exception:
     _gname = ''
 if _gname:
     print(f'GPU：{_gname}')
+    if 'L4' in _gname or 'A100' in _gname:
+        # ★2026-12-07a 対策2：コンピューティングユニット（Colabの残高）が0になると
+        #   その場で止まる。残高はコードから読めないので、長く回す前に見てもらう。
+        print('-' * 54)
+        print('  長時間（数百枚など）回す前に、Colab画面右上の')
+        print('  「コンピューティングユニット」の残りを確認してください。')
+        print('  L4はT4より残りの減りが速く、0になるとその場で止まります。')
+        print('-' * 54)
     if 'T4' in _gname:
         print('-' * 54)
         print('  ⚠️ いまは T4 で起動しています（L4 より遅く、落ちやすい）')
@@ -190,7 +235,7 @@ except Exception:
 try:
     _jst = time.strftime('%m/%d %H:%M', time.gmtime(time.time() + 9 * 3600))
     with open(SESSION_LOG, 'a', encoding='utf-8') as _lf:
-        _lf.write(f'===== {_jst} 起動 (版 {SETUP_VERSION}) =====\n')
+        _lf.write(f'===== {_jst} 起動 (版 {SETUP_VERSION}) GPU {_gname or "不明"} =====\n')
 except Exception:
     pass
 
@@ -391,7 +436,11 @@ if cut_time != -1:
 #   ここでは無害なマウス移動イベントを定期的に流すだけで、実際のボタン操作は一切しない。
 # ★既定は False。既存・今後のノートブックを問わず、明示的にONにした人だけに効かせる
 #   （公開リポジトリ＝全員のGoogleアカウントで動くため、無断で有効化しない）。
-if bool(_opt('タブ操作を自動維持', False)):
+# ★2026-12-07a：既定ONに変更。配ったノートブックには「タブ操作を自動維持 = False」が
+#   書いてあるため、その古い項目は見ない（Falseは配布時の初期値で、本人が選んだ値ではない）。
+#   コンサル生がL4で500枚の予定が240枚で止まった件（12-06）の対策1。
+#   止めたい人だけノートブックに「タブ維持を止める = True」を書く。
+if not bool(_opt('タブ維持を止める', False)):
     try:
         from IPython.display import Javascript, display
         display(Javascript('''
@@ -406,7 +455,8 @@ if bool(_opt('タブ操作を自動維持', False)):
           }, 60000);
         })();
         '''))
-        print('✅ タブ操作の自動維持を開始しました（Colabがアイドルと誤認しにくくなります）')
+        print('✅ タブ操作の自動維持を開始しました（生成を別タブでしていても、Colabに「放置」と見なされにくくなります）')
+        print('   ※このColabのタブは閉じないでください（閉じると維持も止まります）')
     except Exception as _e:
         print(f'⚠️ タブ操作の自動維持を開始できませんでした（続行します）: {_e}')
 
@@ -474,6 +524,11 @@ try:
         "txt2img/Upscale by/value": _opt('DEF_UPSCALE_BY', 1.5),
         "txt2img/Hires steps/value": _opt('DEF_HIRES_STEPS', 10),
         "txt2img/Denoising strength/value": _opt('DEF_DENOISE', 0.5),
+        # ★2026-12-07a 対策3：「Batch count」の上限を100→1000に広げる。
+        #   500枚を「Generate forever」（ブラウザがボタンを押し続ける機能）で回すと、
+        #   PCのスリープ・リンク切れで止まる。Batch count なら1回押すだけで、
+        #   生成はColab側で続く（画像は1枚ごとにドライブへ保存される）。
+        "txt2img/Batch count/maximum": 1000,
     }
     for _k, _v in _updates.items():
         if _k in _ui:  # 既存のキーだけ更新（存在しないキーは触らない＝安全）
