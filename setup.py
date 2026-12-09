@@ -7,7 +7,7 @@
 # 置き場所: https://github.com/akiterupapa-cpu/sd-colab-setup
 # 呼び出し元: ノートブックの1セル目（notebook_cell.py 参照）
 # ============================================================
-SETUP_VERSION = '2026-12-09b'
+SETUP_VERSION = '2026-12-09c'
 
 import os, re, shutil, threading, json, subprocess, time
 
@@ -199,6 +199,7 @@ if _gname:
         print('  何度やっても T4 になる時は、L4 の空きが無いか、')
         print('  コンピューティングユニットが残っていません（Colabの画面右上で確認）')
         print('  L4 がだめな時は A100 を選んで試してください（A100 は残高の減りがさらに速い）')
+        print('  T4 のまま使うなら、T4用のセル（Forge Neo）を持っている人はそちらが速いです')
         print('-' * 54)
         runtime.unassign()
         raise SystemExit('T4のため停止しました（上の説明を見てください）')
@@ -211,6 +212,7 @@ if _gname:
         print('  ※L4 を選んでいても T4 になる時は、L4 の空きが無いか、')
         print('    コンピューティングユニットが残っていません（Colabの画面右上で確認）')
         print('  このまま T4 で続けても使えます')
+        print('  ※T4用のセル（Forge Neo）を持っている人は、T4ではそちらが約2割速いです')
         print('-' * 54)
 
 # ===== ドライブのマウント =====

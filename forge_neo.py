@@ -1,5 +1,5 @@
 # ============================================================
-# Forge Neo 起動（今の Stable Diffusion＝AUTOMATIC1111 の起動とは別の、新しい起動）
+# Forge Neo 起動＝T4用の起動（2026-12-09 田口さん決定：L4/A100 は今の起動 setup.py、T4 はこちら。2本を分けて使う）
 #   ・WebUI本体・実行環境・拡張機能は内蔵ディスク（/content）に毎回入れる
 #     ＝ドライブの今の環境（stable-diffusion-webui）には書き込まない（記録ファイル1つだけ追記する）
 #   ・モデル・LoRA・VAE・embeddings はドライブの今の場所をそのまま読む（コピーしない）
@@ -11,7 +11,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_NEO_VERSION = '2026-12-09c'
+FORGE_NEO_VERSION = '2026-12-09d'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -20,7 +20,7 @@ WEBUI_DIR = '/content/drive/MyDrive/stable-diffusion-webui'   # 今の環境（�
 _T0 = time.time()
 
 print('=' * 54)
-print(f'  Forge Neo 起動　版：{FORGE_NEO_VERSION}')
+print(f'  T4用 Forge Neo 起動　版：{FORGE_NEO_VERSION}')
 print('=' * 54)
 
 
@@ -80,6 +80,8 @@ if not _gname:
     raise SystemExit('【中断】GPUが見つかりません。「ランタイム」→「ランタイムのタイプを変更」で GPU を選んでください')
 _gpu_name, _, _driver = [x.strip() for x in _gname.partition(',')]
 print(f'GPU：{_gpu_name}（ドライバ {_driver}）')
+if 'T4' not in _gpu_name:
+    print(f'【参考】このセルは T4 用です。いま {_gpu_name} なので、いつもの起動（L4・A100用）の方が向いています（このまま続けても使えます）')
 if 'T4' in _gpu_name and bool(_opt('T4なら止める', False)):
     # ★今の起動（setup.py）と同じ。GPUの種類はコードでは選べない（Colab側が割り当てる）
     print('\n【中断】T4 が割り当てられたので止めました（「T4なら止める」がオンのため）')
