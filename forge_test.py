@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09a'
+FORGE_TEST_VERSION = '2026-12-09b'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -102,6 +102,16 @@ _cfg.update({
     'outdir_txt2img_grids': os.path.join(_out, 'txt2img-grids'),
     'outdir_img2img_grids': os.path.join(_out, 'img2img-grids'),
 })
+# ★2026-12-09b：Forge Neo は config.json に自分の版の印（VERSION_UID）が無いと
+#   「古い版から上げた」と判断して Enter 待ちで止まる（Colabでは押せない＝EOFErrorで落ちた）。
+#   印は本体のコードから読む（固定で書くと、本体の版が変わった時にまた止まる）。
+try:
+    _uid = re.search(r'VERSION_UID[^=]*=\s*["\']([^"\']+)["\']',
+                     open(os.path.join(FORGE_DIR, 'modules', 'launch_utils.py'), encoding='utf-8').read())
+    if _uid:
+        _cfg['VERSION_UID'] = _uid.group(1)
+except Exception:
+    pass
 with open(os.path.join(FORGE_DIR, 'config.json'), 'w', encoding='utf-8') as f:
     json.dump(_cfg, f, ensure_ascii=False, indent=2)
 print(f'使うモデル：{_cfg.get("sd_model_checkpoint", "（最初に見つかったもの）")}')
@@ -192,7 +202,13 @@ _args = [
 ]
 _cmd = [VENV_PY, '-u', 'launch.py'] + _args
 _p = subprocess.Popen(_cmd, cwd=FORGE_DIR, env=_env, text=True, bufsize=1,
-                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+# 念のため：それでも「Enterを押して」と聞かれた時に止まらないよう、Enterを先に渡しておく
+try:
+    _p.stdin.write('\n' * 5)
+    _p.stdin.close()
+except Exception:
+    pass
 _PROGRESS_RE = re.compile(r'\d+%\|')
 _port = [7860]
 _shown = False
