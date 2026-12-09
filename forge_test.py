@@ -1,0 +1,223 @@
+# ============================================================
+# Forge Neo 試験起動（今の Stable Diffusion の起動とは別物・試験用）
+#   目的：同じ T4 でも、Forge Neo に替えると速くなるかを測る
+#   ・WebUI本体と実行環境は内蔵ディスク（/content）に入れる＝ドライブの今の環境には書き込まない
+#   ・モデル・LoRA・VAE・embeddings はドライブの今の場所をそのまま読む（コピーしない）
+#   ・生成した画像はドライブの今の保存先（outputs）に保存する
+#   ・起動したら、今の既定の設定で2枚を自動で作り、1枚あたりの秒数を表示する
+# 本体の正本: https://github.com/akiterupapa-cpu/sd-colab-setup （forge_test.py）
+# ★IPythonのマジック（!・%）は書かない。python3 -m py_compile で検算できる状態を保つ
+# ============================================================
+import os, re, json, time, shutil, subprocess, threading, urllib.request
+
+FORGE_TEST_VERSION = '2026-12-09a'
+FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
+FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
+FORGE_DIR = '/content/forge-neo'
+VENV_DIR = '/content/forge_venv'
+WEBUI_DIR = '/content/drive/MyDrive/stable-diffusion-webui'   # 今の環境（読むだけ）
+_T0 = time.time()
+
+print('=' * 54)
+print(f'  Forge Neo 試験起動　版：{FORGE_TEST_VERSION}')
+print('=' * 54)
+
+
+def _opt(name, default):
+    """1セル目で設定した値があれば使う。無ければ配布版と同じ既定値。"""
+    return globals().get(name, default)
+
+
+def sh(cmd, quiet=False):
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if r.returncode != 0 and not quiet:
+        print(((r.stdout or '') + (r.stderr or '')).strip()[-3000:])
+    return r.returncode
+
+
+def _fmt(sec):
+    sec = max(0, int(sec))
+    return f'{sec // 60}分{sec % 60:02d}秒'
+
+
+# ===== GPU =====
+try:
+    _gname = subprocess.run('nvidia-smi --query-gpu=name,driver_version --format=csv,noheader',
+                            shell=True, capture_output=True, text=True, timeout=30).stdout.strip()
+except Exception:
+    _gname = ''
+if not _gname:
+    raise SystemExit('【中断】GPUが見つかりません。「ランタイム」→「ランタイムのタイプを変更」で GPU を選んでください')
+_gpu_name, _, _driver = [x.strip() for x in _gname.partition(',')]
+print(f'GPU：{_gpu_name}（ドライバ {_driver}）')
+
+# ===== ドライブ =====
+from google.colab import drive
+try:
+    drive.mount('/content/drive')
+    os.listdir('/content/drive/MyDrive')
+except Exception as e:
+    _hint = ''
+    if 'credential propagation' in str(e):
+        _hint = ('  ★メニューの「すべてのセルを実行」ではなく、このセルの左の▶を押して実行してください\n')
+    raise SystemExit(f'\n【中断】Googleドライブにアクセスできません（{e}）\n' + _hint +
+                     '  1. 「ランタイム」→「ランタイムを接続解除して削除」\n'
+                     '  2. つなぎ直して、このセルの左の▶をもう一度押してください\n')
+if not os.path.isdir(os.path.join(WEBUI_DIR, 'models', 'Stable-diffusion')):
+    raise SystemExit(f'【中断】今のモデルの置き場所が見つかりません：{WEBUI_DIR}/models/Stable-diffusion')
+
+# ===== uv（部品を速く入れる道具）と Python 3.13 =====
+#   Forge Neo は Python 3.13 前提。uv で 3.13 の実行環境を作る（無ければ uv が取ってくる）
+print('[1/4] 実行環境を作っています…')
+if sh('pip install -q uv') != 0 or not shutil.which('uv'):
+    raise SystemExit('【中断】uv を入れられませんでした（上の赤い文字を田口さんに送ってください）')
+if os.path.exists(VENV_DIR):
+    shutil.rmtree(VENV_DIR)
+if sh(f'uv venv "{VENV_DIR}" --python 3.13 --seed -q') != 0 or not os.path.exists(f'{VENV_DIR}/bin/python'):
+    raise SystemExit('【中断】Python 3.13 の実行環境を作れませんでした（上の赤い文字を田口さんに送ってください）')
+VENV_PY = f'{VENV_DIR}/bin/python'
+
+# ===== Forge Neo 本体（内蔵ディスク・毎回取り直す） =====
+print('[2/4] Forge Neo を取得しています…')
+if os.path.exists(FORGE_DIR):
+    shutil.rmtree(FORGE_DIR)
+if sh(f'git clone -q --branch neo "{FORGE_REPO}" "{FORGE_DIR}"') != 0 \
+        or sh(f'git -C "{FORGE_DIR}" checkout -q {FORGE_COMMIT}') != 0:
+    raise SystemExit('【中断】Forge Neo を取得できませんでした（上の赤い文字を田口さんに送ってください）')
+
+# ===== 今の設定を引き継ぐ（使うモデル・保存先） =====
+_cfg = {}
+try:
+    with open(os.path.join(WEBUI_DIR, 'config.json'), encoding='utf-8') as f:
+        _old = json.load(f)
+    if _old.get('sd_model_checkpoint'):
+        _cfg['sd_model_checkpoint'] = _old['sd_model_checkpoint']
+except Exception:
+    pass
+_out = os.path.join(WEBUI_DIR, 'outputs')
+_cfg.update({
+    'outdir_txt2img_samples': os.path.join(_out, 'txt2img-images'),
+    'outdir_img2img_samples': os.path.join(_out, 'img2img-images'),
+    'outdir_extras_samples': os.path.join(_out, 'extras-images'),
+    'outdir_txt2img_grids': os.path.join(_out, 'txt2img-grids'),
+    'outdir_img2img_grids': os.path.join(_out, 'img2img-grids'),
+})
+with open(os.path.join(FORGE_DIR, 'config.json'), 'w', encoding='utf-8') as f:
+    json.dump(_cfg, f, ensure_ascii=False, indent=2)
+print(f'使うモデル：{_cfg.get("sd_model_checkpoint", "（最初に見つかったもの）")}')
+
+# ===== PyTorch の種類（ドライバが古い時は CUDA 12.6 版にする） =====
+#   Forge Neo の既定は CUDA 13 版。CUDA 13 はドライバ 580 以上が必要。
+_env = dict(os.environ, PYTHONUNBUFFERED='1', MPLBACKEND='Agg')
+try:
+    _drv_major = int(_driver.split('.')[0])
+except Exception:
+    _drv_major = 0
+if _drv_major < 580:
+    _env['TORCH_COMMAND'] = ('pip install torch torchvision '
+                             '--index-url https://download.pytorch.org/whl/cu126')
+    print(f'ドライバ {_driver} のため、CUDA 12.6 版の PyTorch を使います')
+
+# ===== タブ放置で切られないように（今の起動と同じ仕組み） =====
+try:
+    from IPython.display import Javascript, display
+    display(Javascript('''
+    (function(){
+      if (window.__sdKeepAlive) clearInterval(window.__sdKeepAlive);
+      window.__sdKeepAlive = setInterval(function(){
+        document.dispatchEvent(new MouseEvent('mousemove', {bubbles: true,
+          clientX: Math.floor(Math.random()*window.innerWidth),
+          clientY: Math.floor(Math.random()*window.innerHeight)}));
+      }, 60000);
+    })();
+    '''))
+except Exception:
+    pass
+
+# ===== 速さを測る（起動後に自動で2枚） =====
+#   1枚目は準備（モデルの読み込み）込みなので参考。2枚目が本当の速さ。
+#   今の起動（AUTOMATIC1111）では、同じ設定で1枚作ると画像の下に「Time taken」が出るので、それと比べる。
+_ready = threading.Event()
+_PAYLOAD = {
+    'prompt': _opt('FIXED_PROMPT_PREFIX', '1girl, masterpiece, best quality'),
+    'negative_prompt': _opt('FIXED_NEGATIVE', 'bad quality, worst quality'),
+    'width': int(_opt('DEF_WIDTH', 832)), 'height': int(_opt('DEF_HEIGHT', 1216)),
+    'steps': int(_opt('DEF_STEPS', 30)), 'cfg_scale': float(_opt('DEF_CFG', 3)),
+    'sampler_name': _opt('DEF_SAMPLER', 'DPM++ 2M'),
+    'enable_hr': bool(_opt('DEF_HIRES', True)), 'hr_upscaler': _opt('DEF_UPSCALER', 'Latent'),
+    'hr_scale': float(_opt('DEF_UPSCALE_BY', 1.5)),
+    'hr_second_pass_steps': int(_opt('DEF_HIRES_STEPS', 10)),
+    'denoising_strength': float(_opt('DEF_DENOISE', 0.5)),
+    'seed': 12345, 'batch_size': 1, 'n_iter': 1,
+    'save_images': False, 'send_images': False,
+}
+
+
+def _bench():
+    _ready.wait()
+    time.sleep(5)
+    print(f'\n[速さ] 測っています（{_PAYLOAD["width"]}x{_PAYLOAD["height"]}・{_PAYLOAD["steps"]}ステップ'
+          f'{"・Hires " + str(_PAYLOAD["hr_scale"]) + "倍" if _PAYLOAD["enable_hr"] else ""}）。'
+          f'終わるまで画面では生成しないでください…', flush=True)
+    times = []
+    for i in range(2):
+        t = time.time()
+        try:
+            req = urllib.request.Request(f'http://127.0.0.1:{_port[0]}/sdapi/v1/txt2img',
+                                         data=json.dumps(_PAYLOAD).encode(),
+                                         headers={'Content-Type': 'application/json'})
+            urllib.request.urlopen(req, timeout=1800).read()
+        except Exception as e:
+            print(f'[速さ] {i + 1}枚目で失敗しました：{e}', flush=True)
+            return
+        times.append(time.time() - t)
+        print(f'[速さ] {i + 1}枚目：{times[-1]:.1f}秒' + ('（準備込み・参考）' if i == 0 else ''), flush=True)
+    print('=' * 54)
+    print(f'[速さ] 結果：1枚あたり 約{times[1]:.0f}秒（{_gpu_name}・Forge Neo）')
+    print('  今の起動で同じ設定の1枚の「Time taken」と比べてください')
+    print('  測り終わったので、上のリンクから普通に使えます')
+    print('=' * 54, flush=True)
+
+
+threading.Thread(target=_bench, daemon=True).start()
+
+# ===== 起動 =====
+print('[3/4] 部品を入れて起動しています（初回は5〜10分。画面が止まって見えても待ってください）…')
+_args = [
+    '--share', '--api', '--uv',
+    '--ckpt-dirs', os.path.join(WEBUI_DIR, 'models', 'Stable-diffusion'),
+    '--lora-dirs', os.path.join(WEBUI_DIR, 'models', 'Lora'),
+    '--vae-dirs', os.path.join(WEBUI_DIR, 'models', 'VAE'),
+    '--embeddings-dir', os.path.join(WEBUI_DIR, 'embeddings'),
+]
+_cmd = [VENV_PY, '-u', 'launch.py'] + _args
+_p = subprocess.Popen(_cmd, cwd=FORGE_DIR, env=_env, text=True, bufsize=1,
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+_PROGRESS_RE = re.compile(r'\d+%\|')
+_port = [7860]
+_shown = False
+_lines = 0
+for _raw in _p.stdout:
+    _line = _raw.split('\r')[-1] if '\r' in _raw else _raw
+    if _PROGRESS_RE.search(_line):
+        continue
+    if _lines < 3000 or re.search(r'(Error|Traceback|Exception|gradio\.live)', _line):
+        print(_line, end='' if _line.endswith('\n') else '\n')
+        _lines += 1
+    if 'Running on local URL' in _line and not _ready.is_set():
+        _m = re.search(r':(\d+)\s*$', _line.strip())
+        if _m:
+            _port[0] = int(_m.group(1))
+        print(f'[4/4] 起動しました（ここまで {_fmt(time.time() - _T0)}）', flush=True)
+        _ready.set()
+    if 'gradio.live' in _line and not _shown:
+        _u = [w for w in _line.split() if 'gradio.live' in w]
+        if _u:
+            _shown = True
+            print('\n' + '=' * 54)
+            print('  ★ Forge Neo（試験）はこちらから開いてください')
+            print(f'  {_u[0].rstrip(chr(34) + chr(39) + ",")}')
+            print('=' * 54 + '\n', flush=True)
+_p.wait()
+if not _ready.is_set():
+    print('\n⚠️ 起動しないまま終了しました。上の赤い文字（エラー）の最後の数行を田口さんに送ってください。')
