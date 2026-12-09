@@ -7,7 +7,7 @@
 # 置き場所: https://github.com/akiterupapa-cpu/sd-colab-setup
 # 呼び出し元: ノートブックの1セル目（notebook_cell.py 参照）
 # ============================================================
-SETUP_VERSION = '2026-12-07a'
+SETUP_VERSION = '2026-12-09a'
 
 import os, re, shutil, threading, json, subprocess, time
 
@@ -185,6 +185,23 @@ if _gname:
         print('  「コンピューティングユニット」の残りを確認してください。')
         print('  L4はT4より残りの減りが速く、0になるとその場で止まります。')
         print('-' * 54)
+    # ★2026-12-09a：「T4なら止める」（ノートブックのチェック・既定OFF）
+    #   GPUの種類はColabが決めるのでコードからL4は選べない。できるのは
+    #   T4だった時に、ドライブ接続やインストールに進まずすぐ止めて
+    #   ランタイムを返すこと（T4で何十分もセットアップして無駄にしない）。
+    #   条件は「名前にT4を含む時だけ」。L4/A100/G4など他の名前では止めない。
+    if 'T4' in _gname and bool(_opt('T4なら止める', False)):
+        print('-' * 54)
+        print('  T4 につながったので、ここで止めます（「T4なら止める」がON）')
+        print('  もう一度 L4 につなぐには：')
+        print('   1. 「ランタイム」→「ランタイムのタイプを変更」で L4 を選んで保存')
+        print('   2. このセルの左の▶をもう一度押す')
+        print('  何度やっても T4 になる時は、L4 の空きが無いか、')
+        print('  コンピューティングユニットが残っていません（Colabの画面右上で確認）')
+        print('  時間をおくか、G4 GPU を選んで試してください')
+        print('-' * 54)
+        runtime.unassign()
+        raise SystemExit('T4のため停止しました（上の説明を見てください）')
     if 'T4' in _gname:
         print('-' * 54)
         print('  ⚠️ いまは T4 で起動しています（L4 より遅く、落ちやすい）')
@@ -201,8 +218,17 @@ try:
     drive.mount('/content/drive')          # マウント済みなら何もしない
     os.listdir('/content/drive/MyDrive')   # ★本当に読めるか実際に確かめる
 except Exception as e:
+    # ★2026-12-09a：Colabは、ドライブの許可をセル左の▶で実行した時にしか出さない。
+    #   メニューの「すべてのセルを実行」だと許可が出ず
+    #   「credential propagation was unsuccessful」で落ちる（12-09 田口さんの画面で確認）。
+    _hint = ''
+    if 'credential propagation' in str(e):
+        _hint = ('  ★まず：メニューの「すべてのセルを実行」ではなく、\n'
+                 '    このセルの左の▶を押して実行してください（ドライブの許可はこの時だけ出ます）\n'
+                 '  それでも同じ時だけ、下の手順へ\n')
     raise SystemExit(
         f'\n【中断】Googleドライブにアクセスできません（{e}）\n'
+        + _hint +
         '  1. メニューの「ランタイム」→「ランタイムを接続解除して削除」\n'
         '     ※「再起動」では直りません。必ず「削除」を選んでください\n'
         '  2. つなぎ直して、このセルをもう一度実行してください\n'
