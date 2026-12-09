@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09g'
+FORGE_TEST_VERSION = '2026-12-09h'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -257,7 +257,10 @@ def _bench():
     print('=' * 54, flush=True)
 
 
-threading.Thread(target=_bench, daemon=True).start()
+# ★2026-12-09h：速さはもう測れた（T4で1枚約65秒）ので、自動の測定は既定でしない。
+#   測定中に画面から生成すると2枚ぶんメモリを使い、止まる原因になるため
+if bool(_opt('速さを測る', False)):
+    threading.Thread(target=_bench, daemon=True).start()
 
 
 def _mem_watch():
@@ -286,6 +289,10 @@ _args = [
     # ★2026-12-09f：画面から生成した1枚で、仕上げ（VAE）の直前に Colab ごと止まった（エラー表示なし）。
     #   仕上げを小分けにして、使うメモリを減らす（少し遅くなる）
     '--tiled-conv2d', '256',
+    # ★2026-12-09h：2枚目で本体のメモリ（約13GB）を使い切り、Colabに止められた（終了コード -9・12484/12975MB）。
+    #   Forge Neo は既定で、使い終わったモデルをGPUから本体のメモリへ移す。T4のGPUは15GBあり
+    #   モデル（約7.4GB）が入りきるので、GPUに置いたままにして本体のメモリを使わせない
+    '--highvram',
     '--ckpt-dirs', os.path.join(WEBUI_DIR, 'models', 'Stable-diffusion'),
     '--lora-dirs', os.path.join(WEBUI_DIR, 'models', 'Lora'),
     '--vae-dirs', os.path.join(WEBUI_DIR, 'models', 'VAE'),
@@ -316,6 +323,7 @@ for _raw in _p.stdout:
         if _m:
             _port[0] = int(_m.group(1))
         print(f'[4/4] 起動しました（ここまで {_fmt(time.time() - _T0)}）', flush=True)
+        print('  ※最初の1枚だけ、モデルの読み込みで4〜5分かかります。2枚目からは1枚約1分です', flush=True)
         _ready.set()
     if 'gradio.live' in _line and not _shown:
         _u = [w for w in _line.split() if 'gradio.live' in w]
