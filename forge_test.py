@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09f'
+FORGE_TEST_VERSION = '2026-12-09g'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -23,9 +23,34 @@ print(f'  Forge Neo 試験起動　版：{FORGE_TEST_VERSION}')
 print('=' * 54)
 
 
+_A1111_KEYS = {
+    'FIXED_PROMPT_PREFIX': 'txt2img/Prompt/value', 'FIXED_NEGATIVE': 'txt2img/Negative prompt/value',
+    'DEF_WIDTH': 'txt2img/Width/value', 'DEF_HEIGHT': 'txt2img/Height/value',
+    'DEF_CFG': 'txt2img/CFG Scale/value',
+    'DEF_STEPS': 'customscript/sampler.py/txt2img/Sampling steps/value',
+    'DEF_SAMPLER': 'customscript/sampler.py/txt2img/Sampling method/value',
+    'DEF_HIRES': 'txt2img/Hires. fix/value', 'DEF_UPSCALER': 'txt2img/Upscaler/value',
+    'DEF_UPSCALE_BY': 'txt2img/Upscale by/value', 'DEF_HIRES_STEPS': 'txt2img/Hires steps/value',
+    'DEF_DENOISE': 'txt2img/Denoising strength/value',
+}
+_a1111_ui = None
+
+
 def _opt(name, default):
-    """1セル目で設定した値があれば使う。無ければ配布版と同じ既定値。"""
-    return globals().get(name, default)
+    """いつもの設定を読む（2026-12-09g）。
+    ①1セル目を同じランタイムで動かしていればその値 ②無ければ、いつもの起動が最後に
+    ドライブへ書いた ui-config.json（＝1セル目の設定がそのまま入っている）③それも無ければ既定値"""
+    global _a1111_ui
+    if name in globals():
+        return globals()[name]
+    if _a1111_ui is None:
+        try:
+            with open('/content/drive/MyDrive/stable-diffusion-webui/ui-config.json', encoding='utf-8') as f:
+                _a1111_ui = json.load(f)
+        except Exception:
+            _a1111_ui = {}
+    v = _a1111_ui.get(_A1111_KEYS.get(name, ''), None)
+    return default if v is None else v
 
 
 def sh(cmd, quiet=False):
@@ -104,6 +129,36 @@ _cfg.update({
     'outdir_txt2img_grids': os.path.join(_out, 'txt2img-grids'),
     'outdir_img2img_grids': os.path.join(_out, 'img2img-grids'),
 })
+# ★2026-12-09g：画面の初期値をいつもの設定にする。
+#   Forge Neo は「UIの種類（sd/xl/flux）」ごとの設定が、Steps・CFG・サイズ・サンプラーを上書きする。
+#   いつものモデルは SDXL 系なので「xl」を選んだ状態にし、その xl の値をいつもの設定にする
+_ckpt = _cfg.get('sd_model_checkpoint')
+_cfg.update({
+    'forge_preset': 'xl',
+    'xl_t2i_sampler': _opt('DEF_SAMPLER', 'DPM++ 2M'),
+    'xl_t2i_scheduler': 'Automatic',
+    'xl_t2i_step': int(_opt('DEF_STEPS', 30)),
+    'xl_t2i_hr_step': int(_opt('DEF_HIRES_STEPS', 10)),
+    'xl_t2i_cfg': float(_opt('DEF_CFG', 3)),
+    'xl_t2i_hr_cfg': float(_opt('DEF_CFG', 3)),
+    'xl_t2i_width': int(_opt('DEF_WIDTH', 832)),
+    'xl_t2i_height': int(_opt('DEF_HEIGHT', 1216)),
+})
+if _ckpt:
+    _cfg['forge_checkpoint_xl'] = _ckpt
+_uicfg = {
+    'txt2img/Prompt/value': _opt('FIXED_PROMPT_PREFIX', ''),
+    'txt2img/Negative Prompt/value': _opt('FIXED_NEGATIVE', ''),
+    'txt2img/Hires. fix/value': bool(_opt('DEF_HIRES', True)),
+    'txt2img/Upscaler/value': _opt('DEF_UPSCALER', 'Latent'),
+    'txt2img/Upscale by/value': float(_opt('DEF_UPSCALE_BY', 1.5)),
+    'txt2img/Hires steps/value': int(_opt('DEF_HIRES_STEPS', 10)),
+    'txt2img/Denoising strength/value': float(_opt('DEF_DENOISE', 0.5)),
+    'txt2img/Batch Count/maximum': 1000,   # 今の起動と同じく、Batch Count で最大1000枚
+}
+with open(os.path.join(FORGE_DIR, 'ui-config.json'), 'w', encoding='utf-8') as f:
+    json.dump(_uicfg, f, ensure_ascii=False, indent=2)
+
 # ★2026-12-09b：Forge Neo は config.json に自分の版の印（VERSION_UID）が無いと
 #   「古い版から上げた」と判断して Enter 待ちで止まる（Colabでは押せない＝EOFErrorで落ちた）。
 #   印は本体のコードから読む（固定で書くと、本体の版が変わった時にまた止まる）。
@@ -117,6 +172,10 @@ except Exception:
 with open(os.path.join(FORGE_DIR, 'config.json'), 'w', encoding='utf-8') as f:
     json.dump(_cfg, f, ensure_ascii=False, indent=2)
 print(f'使うモデル：{_cfg.get("sd_model_checkpoint", "（最初に見つかったもの）")}')
+print(f'画面の初期値：{_cfg["xl_t2i_width"]}x{_cfg["xl_t2i_height"]}・{_cfg["xl_t2i_step"]}ステップ・CFG {_cfg["xl_t2i_cfg"]}・'
+      f'{_cfg["xl_t2i_sampler"]}・Hires {_uicfg["txt2img/Upscale by/value"]}倍（{_uicfg["txt2img/Upscaler/value"]}）')
+print(f'プロンプトの初期値：{"いつものものを入れました" if _uicfg["txt2img/Prompt/value"] else "（空）"}')
+print(f'保存先：{_cfg["outdir_txt2img_samples"]}（日付ごとのフォルダに保存）')
 
 # ===== PyTorch の種類（ドライバが古い時は CUDA 12.6 版にする） =====
 #   Forge Neo の既定は CUDA 13 版。CUDA 13 はドライバ 580 以上が必要。
