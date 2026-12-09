@@ -11,7 +11,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_NEO_VERSION = '2026-12-09b'
+FORGE_NEO_VERSION = '2026-12-09c'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -43,8 +43,11 @@ def _opt(name, default):
     ドライブへ書いた ui-config.json（＝1セル目の設定がそのまま入っている）③それも無ければ既定値"""
     global _a1111_ui
     # ★空欄・0 は「いつもの起動と同じ」の意味（配布セルの欄を空けておけば、各自の1セル目の値を使う）
-    if name in globals() and globals()[name] not in ('', None, 0):
-        return globals()[name]
+    #   ただし True/False のチェック欄は、False も本人が選んだ値として使う（False == 0 に注意）
+    if name in globals():
+        _g = globals()[name]
+        if isinstance(_g, bool) or _g not in ('', None, 0):
+            return _g
     if _a1111_ui is None:
         try:
             with open('/content/drive/MyDrive/stable-diffusion-webui/ui-config.json', encoding='utf-8') as f:
