@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09i'
+FORGE_TEST_VERSION = '2026-12-09j'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -155,6 +155,10 @@ _uicfg = {
     'txt2img/Hires steps/value': int(_opt('DEF_HIRES_STEPS', 10)),
     'txt2img/Denoising strength/value': float(_opt('DEF_DENOISE', 0.5)),
     'txt2img/Batch Count/maximum': 1000,   # 今の起動と同じく、Batch Count で最大1000枚
+    # ★2026-12-09j：Spectrum（途中の計算を予想で省いて速くする）を最初からオン・Cache Window を最大の10に。
+    #   T4で 1分13秒→約1分・画質の差は見て分からなかった（田口さん確認）
+    'customscript/spectrum.py/txt2img/Spectrum Integrated/value': True,
+    'customscript/spectrum.py/txt2img/Cache Window/value': 10,
 }
 with open(os.path.join(FORGE_DIR, 'ui-config.json'), 'w', encoding='utf-8') as f:
     json.dump(_uicfg, f, ensure_ascii=False, indent=2)
@@ -174,6 +178,7 @@ with open(os.path.join(FORGE_DIR, 'config.json'), 'w', encoding='utf-8') as f:
 print(f'使うモデル：{_cfg.get("sd_model_checkpoint", "（最初に見つかったもの）")}')
 print(f'画面の初期値：{_cfg["xl_t2i_width"]}x{_cfg["xl_t2i_height"]}・{_cfg["xl_t2i_step"]}ステップ・CFG {_cfg["xl_t2i_cfg"]}・'
       f'{_cfg["xl_t2i_sampler"]}・Hires {_uicfg["txt2img/Upscale by/value"]}倍（{_uicfg["txt2img/Upscaler/value"]}）')
+print('速くする機能：Spectrum をオン（Cache Window 10）')
 print(f'プロンプトの初期値：{"いつものものを入れました" if _uicfg["txt2img/Prompt/value"] else "（空）"}')
 print(f'保存先：{_cfg["outdir_txt2img_samples"]}（日付ごとのフォルダに保存）')
 
