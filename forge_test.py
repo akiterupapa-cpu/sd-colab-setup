@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09e'
+FORGE_TEST_VERSION = '2026-12-09f'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -200,6 +200,23 @@ def _bench():
 
 threading.Thread(target=_bench, daemon=True).start()
 
+
+def _mem_watch():
+    """★2026-12-09f：止まった時に「メモリ不足だったか」を後から分かるよう、30秒ごとに残りを出す"""
+    while True:
+        time.sleep(30)
+        try:
+            ram = subprocess.run("free -m | awk '/Mem:/{print $3\"/\"$2}'", shell=True,
+                                 capture_output=True, text=True).stdout.strip()
+            gpu = subprocess.run('nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits',
+                                 shell=True, capture_output=True, text=True).stdout.strip().replace(', ', '/')
+            print(f'[メモリ] 本体 {ram} MB ／ GPU {gpu} MB', flush=True)
+        except Exception:
+            pass
+
+
+threading.Thread(target=_mem_watch, daemon=True).start()
+
 # ===== 起動 =====
 print('[3/4] 部品を入れて起動しています（初回は5〜10分。画面が止まって見えても待ってください）…')
 _args = [
@@ -207,6 +224,9 @@ _args = [
     #   部品を入れてしまい、試験用の環境に PyTorch が入らず「GPUを使えない」で止まった。
     #   試験用環境の python -m pip なら、必ず試験用環境に入る（少し遅いが確実）
     '--share', '--api',
+    # ★2026-12-09f：画面から生成した1枚で、仕上げ（VAE）の直前に Colab ごと止まった（エラー表示なし）。
+    #   仕上げを小分けにして、使うメモリを減らす（少し遅くなる）
+    '--tiled-conv2d', '256',
     '--ckpt-dirs', os.path.join(WEBUI_DIR, 'models', 'Stable-diffusion'),
     '--lora-dirs', os.path.join(WEBUI_DIR, 'models', 'Lora'),
     '--vae-dirs', os.path.join(WEBUI_DIR, 'models', 'VAE'),
@@ -246,6 +266,10 @@ for _raw in _p.stdout:
             print('  ★ Forge Neo（試験）はこちらから開いてください')
             print(f'  {_u[0].rstrip(chr(34) + chr(39) + ",")}')
             print('=' * 54 + '\n', flush=True)
-_p.wait()
+_rc = _p.wait()
+if _ready.is_set():
+    print(f'\n⚠️ Forge Neo が止まりました（終了コード {_rc}）。'
+          + ('メモリ不足で止められた可能性が高いです。' if _rc in (-9, 137) else '')
+          + 'すぐ上の [メモリ] の行と、赤い文字があればその最後の数行を田口さんに送ってください。')
 if not _ready.is_set():
     print('\n⚠️ 起動しないまま終了しました。上の赤い文字（エラー）の最後の数行を田口さんに送ってください。')
