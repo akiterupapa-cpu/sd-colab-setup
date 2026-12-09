@@ -7,7 +7,7 @@
 # 置き場所: https://github.com/akiterupapa-cpu/sd-colab-setup
 # 呼び出し元: ノートブックの1セル目（notebook_cell.py 参照）
 # ============================================================
-SETUP_VERSION = '2026-12-09c'
+SETUP_VERSION = '2026-12-10a'
 
 import os, re, shutil, threading, json, subprocess, time
 
@@ -566,6 +566,33 @@ try:
     print("✅ UIの初期値を常用設定に更新しました（次の起動からこの値で始まります）")
 except Exception as _e:
     print(f"⚠️ UI初期値の更新をスキップ（ui-config.jsonが未生成かも）: {_e}")
+
+# ===== 保存先は必ずドライブ（2026-12-10：生徒さんから「画像が保存できない」） =====
+#   設定画面で保存先を Colab の中（/content/… でドライブの外）にしていると、切断で消える。
+#   「作った画像を毎回保存する」がオフだと、作っても保存されない。この2つだけ直す（ほかの設定は触らない）
+_cfg_path = os.path.join(WEBUI_DIR, 'config.json')
+try:
+    with open(_cfg_path, encoding='utf-8') as _f:
+        _c = json.load(_f)
+    _fixed = []
+    for _k, _v in list(_c.items()):
+        if not (_k.startswith('outdir') and isinstance(_v, str) and _v.strip()):
+            continue
+        _abs = _v if os.path.isabs(_v) else os.path.join(WEBUI_DIR, _v)
+        if not os.path.realpath(_abs).startswith('/content/drive/'):
+            _c[_k] = ''   # 空欄＝WebUIの既定の場所（ドライブの stable-diffusion-webui/outputs）
+            _fixed.append(f'{_k}（元：{_v}）')
+    if _c.get('samples_save') is False:
+        _c['samples_save'] = True
+        _fixed.append('作った画像を毎回保存する（オフ→オン）')
+    if _fixed:
+        with open(_cfg_path, 'w', encoding='utf-8') as _f:
+            json.dump(_c, _f, ensure_ascii=False, indent=4)
+        print('✅ 保存先をドライブに直しました：' + '、'.join(_fixed))
+except FileNotFoundError:
+    pass   # 初回はまだ無い＝既定のドライブの場所に保存される
+except Exception as _e:
+    print(f'⚠️ 保存先の確認をスキップ：{_e}')
 
 _start_resource_watch()
 print("起動中...（1〜2分ほどで、下に https://〜.gradio.live のリンクが出ます）")

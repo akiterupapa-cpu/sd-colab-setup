@@ -11,7 +11,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_NEO_VERSION = '2026-12-09d'
+FORGE_NEO_VERSION = '2026-12-10a'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -241,6 +241,10 @@ _cfg.update({
     'outdir_extras_samples': os.path.join(_out, 'extras-images'),
     'outdir_txt2img_grids': os.path.join(_out, 'txt2img-grids'),
     'outdir_img2img_grids': os.path.join(_out, 'img2img-grids'),
+    # ★2026-12-10：「保存」ボタンと img2img の元画像の置き場も、既定のままだと Forge Neo の中
+    #   （Colab の中＝切断で消える）になる。今の起動と同じドライブの場所にする
+    'outdir_save': os.path.join(WEBUI_DIR, 'log', 'images'),
+    'outdir_init_images': os.path.join(_out, 'init-images'),
 })
 # ★2026-12-09l：保存先は人によって設定画面で変えている。決め打ちすると「ドライブに保存されていない」
 #   （実際は既定の場所に保存）になった。今の起動の設定に保存先・保存の形があれば、そのまま引き継ぐ
@@ -254,8 +258,20 @@ for _k in ('outdir_samples', 'outdir_txt2img_samples', 'outdir_img2img_samples',
         continue
     if isinstance(_v, str) and _k.startswith('outdir') and not os.path.isabs(_v):
         _v = os.path.join(WEBUI_DIR, _v)   # 相対の書き方は、今の起動のフォルダから数える
+    # ★2026-12-10：生徒さんから「画像が保存できない」。保存先がドライブの外（Colab の中）を
+    #   指していると、切断で消える。ドライブの外を指す保存先は引き継がず、既定のドライブの場所にする
+    if _k.startswith('outdir') and not os.path.realpath(_v).startswith('/content/drive/'):
+        print(f'【注意】保存先がドライブの外になっていたので、ドライブに直しました（元：{_v}）')
+        continue
     _cfg[_k] = _v
+# 「作った画像を毎回保存する」は必ずオン（オフを引き継ぐと、作っても保存されない）
+_cfg['samples_save'] = True
 _save_dir = _cfg.get('outdir_samples') or _cfg['outdir_txt2img_samples']
+for _d in {_save_dir, _cfg['outdir_txt2img_samples'], _cfg['outdir_save']}:
+    try:
+        os.makedirs(_d, exist_ok=True)
+    except Exception as _e:
+        print(f'【注意】保存先のフォルダを作れませんでした：{_d}（{_e}）')
 # 日本語化（今の起動で使っている表示の言語）も引き継ぐ
 for _k, _v in _old.items():
     if _k == 'localization' or _k.startswith('bilingual_localization'):
