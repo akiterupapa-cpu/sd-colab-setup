@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09d'
+FORGE_TEST_VERSION = '2026-12-09e'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -163,6 +163,10 @@ _PAYLOAD = {
     'hr_scale': float(_opt('DEF_UPSCALE_BY', 1.5)),
     'hr_second_pass_steps': int(_opt('DEF_HIRES_STEPS', 10)),
     'denoising_strength': float(_opt('DEF_DENOISE', 0.5)),
+    # ★2026-12-09e：Forge Neo の窓口は、この2つを渡さないと Hires で落ちる／
+    #   Hires の2回目だけ CFG=1（ネガティブ無視）になり今と条件が変わる
+    'hr_additional_modules': ['Use same choices'],
+    'hr_cfg': float(_opt('DEF_CFG', 3)),
     'seed': 12345, 'batch_size': 1, 'n_iter': 1,
     'save_images': False, 'send_images': False,
 }
