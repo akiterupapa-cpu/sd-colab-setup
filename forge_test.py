@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09b'
+FORGE_TEST_VERSION = '2026-12-09c'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -118,7 +118,10 @@ print(f'使うモデル：{_cfg.get("sd_model_checkpoint", "（最初に見つ�
 
 # ===== PyTorch の種類（ドライバが古い時は CUDA 12.6 版にする） =====
 #   Forge Neo の既定は CUDA 13 版。CUDA 13 はドライバ 580 以上が必要。
-_env = dict(os.environ, PYTHONUNBUFFERED='1', MPLBACKEND='Agg')
+_env = dict(os.environ, PYTHONUNBUFFERED='1', MPLBACKEND='Agg',
+            VIRTUAL_ENV=VENV_DIR, PATH=f'{VENV_DIR}/bin:' + os.environ.get('PATH', ''))
+for _k in ('UV_SYSTEM_PYTHON', 'PIP_USER', 'PYTHONPATH'):   # Colab本体へ入れさせる設定を外す
+    _env.pop(_k, None)
 try:
     _drv_major = int(_driver.split('.')[0])
 except Exception:
@@ -194,7 +197,10 @@ threading.Thread(target=_bench, daemon=True).start()
 # ===== 起動 =====
 print('[3/4] 部品を入れて起動しています（初回は5〜10分。画面が止まって見えても待ってください）…')
 _args = [
-    '--share', '--api', '--uv',
+    # ★2026-12-09c：--uv をやめた。Colabでは uv が試験用の実行環境ではなく Colab 本体（/usr）へ
+    #   部品を入れてしまい、試験用の環境に PyTorch が入らず「GPUを使えない」で止まった。
+    #   試験用環境の python -m pip なら、必ず試験用環境に入る（少し遅いが確実）
+    '--share', '--api',
     '--ckpt-dirs', os.path.join(WEBUI_DIR, 'models', 'Stable-diffusion'),
     '--lora-dirs', os.path.join(WEBUI_DIR, 'models', 'Lora'),
     '--vae-dirs', os.path.join(WEBUI_DIR, 'models', 'VAE'),
