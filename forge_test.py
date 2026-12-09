@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09k'
+FORGE_TEST_VERSION = '2026-12-09l'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -120,7 +120,7 @@ try:
         #   見つけられず別のモデルを使った。名前だけにして渡す
         _cfg['sd_model_checkpoint'] = re.sub(r'\s*\[[0-9a-f]+\]\s*$', '', _old['sd_model_checkpoint'])
 except Exception:
-    pass
+    _old = {}
 _out = os.path.join(WEBUI_DIR, 'outputs')
 _cfg.update({
     'outdir_txt2img_samples': os.path.join(_out, 'txt2img-images'),
@@ -129,6 +129,20 @@ _cfg.update({
     'outdir_txt2img_grids': os.path.join(_out, 'txt2img-grids'),
     'outdir_img2img_grids': os.path.join(_out, 'img2img-grids'),
 })
+# ★2026-12-09l：保存先は人によって設定画面で変えている。決め打ちすると「ドライブに保存されていない」
+#   （実際は既定の場所に保存）になった。今の起動の設定に保存先・保存の形があれば、そのまま引き継ぐ
+#   （setup.py の _count_new_images も同じ理由で config.json を先に見ている）
+for _k in ('outdir_samples', 'outdir_txt2img_samples', 'outdir_img2img_samples', 'outdir_extras_samples',
+           'outdir_grids', 'outdir_txt2img_grids', 'outdir_img2img_grids', 'outdir_save', 'outdir_init_images',
+           'samples_save', 'samples_format', 'samples_filename_pattern', 'save_to_dirs', 'grid_save',
+           'directories_filename_pattern', 'directories_max_prompt_words', 'save_images_add_number'):
+    _v = _old.get(_k)
+    if _v is None or (isinstance(_v, str) and not _v.strip()):
+        continue
+    if isinstance(_v, str) and _k.startswith('outdir') and not os.path.isabs(_v):
+        _v = os.path.join(WEBUI_DIR, _v)   # 相対の書き方は、今の起動のフォルダから数える
+    _cfg[_k] = _v
+_save_dir = _cfg.get('outdir_samples') or _cfg['outdir_txt2img_samples']
 # ★2026-12-09g：画面の初期値をいつもの設定にする。
 #   Forge Neo は「UIの種類（sd/xl/flux）」ごとの設定が、Steps・CFG・サイズ・サンプラーを上書きする。
 #   いつものモデルは SDXL 系なので「xl」を選んだ状態にし、その xl の値をいつもの設定にする
@@ -180,7 +194,7 @@ print(f'画面の初期値：{_cfg["xl_t2i_width"]}x{_cfg["xl_t2i_height"]}・{_
       f'{_cfg["xl_t2i_sampler"]}・Hires {_uicfg["txt2img/Upscale by/value"]}倍（{_uicfg["txt2img/Upscaler/value"]}）')
 print('速くする機能：Spectrum をオン（Cache Window 10）')
 print(f'プロンプトの初期値：{"いつものものを入れました" if _uicfg["txt2img/Prompt/value"] else "（空）"}')
-print(f'保存先：{_cfg["outdir_txt2img_samples"]}（日付ごとのフォルダに保存）')
+print(f'保存先：{_save_dir.replace("/content/drive/", "")}（今の起動と同じ場所）')
 
 # ===== PyTorch の種類（ドライバが古い時は CUDA 12.6 版にする） =====
 #   Forge Neo の既定は CUDA 13 版。CUDA 13 はドライバ 580 以上が必要。
@@ -315,7 +329,7 @@ def _save_watch():
     """★2026-12-09k：「ドライブに保存されていない」と言われた。作った絵がどこへ保存されたかを
     毎回1行出す（ドライブ以外＝Forge Neo の中に保存された時は、はっきり警告する）"""
     _seen = set()
-    _dirs = [os.path.join(WEBUI_DIR, 'outputs'), os.path.join(FORGE_DIR, 'outputs')]
+    _dirs = list(dict.fromkeys([_save_dir, os.path.join(WEBUI_DIR, 'outputs'), os.path.join(FORGE_DIR, 'outputs')]))
     _t0 = time.time()
     while True:
         time.sleep(15)
@@ -332,7 +346,7 @@ def _save_watch():
                     except OSError:
                         continue
                     _seen.add(fp)
-                    if fp.startswith(WEBUI_DIR):
+                    if fp.startswith('/content/drive/'):
                         print(f'[保存] ドライブに保存しました：{fp.replace("/content/drive/", "")}', flush=True)
                     else:
                         print(f'[保存]【注意】ドライブではなく Colab の中に保存されました（切断で消えます）：{fp}', flush=True)
