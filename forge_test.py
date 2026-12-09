@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09j'
+FORGE_TEST_VERSION = '2026-12-09k'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -309,6 +309,36 @@ def _warmup():
 
 
 threading.Thread(target=_warmup, daemon=True).start()
+
+
+def _save_watch():
+    """★2026-12-09k：「ドライブに保存されていない」と言われた。作った絵がどこへ保存されたかを
+    毎回1行出す（ドライブ以外＝Forge Neo の中に保存された時は、はっきり警告する）"""
+    _seen = set()
+    _dirs = [os.path.join(WEBUI_DIR, 'outputs'), os.path.join(FORGE_DIR, 'outputs')]
+    _t0 = time.time()
+    while True:
+        time.sleep(15)
+        for d in _dirs:
+            for root, _, files in os.walk(d):
+                for fn in files:
+                    fp = os.path.join(root, fn)
+                    if fp in _seen or not fn.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
+                        continue
+                    try:
+                        if os.path.getmtime(fp) < _t0:
+                            _seen.add(fp)
+                            continue
+                    except OSError:
+                        continue
+                    _seen.add(fp)
+                    if fp.startswith(WEBUI_DIR):
+                        print(f'[保存] ドライブに保存しました：{fp.replace("/content/drive/", "")}', flush=True)
+                    else:
+                        print(f'[保存]【注意】ドライブではなく Colab の中に保存されました（切断で消えます）：{fp}', flush=True)
+
+
+threading.Thread(target=_save_watch, daemon=True).start()
 
 
 def _mem_watch():
