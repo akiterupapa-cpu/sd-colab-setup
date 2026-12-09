@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09c'
+FORGE_TEST_VERSION = '2026-12-09d'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -91,7 +91,9 @@ try:
     with open(os.path.join(WEBUI_DIR, 'config.json'), encoding='utf-8') as f:
         _old = json.load(f)
     if _old.get('sd_model_checkpoint'):
-        _cfg['sd_model_checkpoint'] = _old['sd_model_checkpoint']
+        # ★2026-12-09d：今の起動は「名前 [ハッシュ]」で覚えているが、Forge Neo はこの形だと
+        #   見つけられず別のモデルを使った。名前だけにして渡す
+        _cfg['sd_model_checkpoint'] = re.sub(r'\s*\[[0-9a-f]+\]\s*$', '', _old['sd_model_checkpoint'])
 except Exception:
     pass
 _out = os.path.join(WEBUI_DIR, 'outputs')
