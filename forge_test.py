@@ -10,7 +10,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_TEST_VERSION = '2026-12-09h'
+FORGE_TEST_VERSION = '2026-12-09i'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -232,7 +232,7 @@ _PAYLOAD = {
 
 
 def _bench():
-    _ready.wait()
+    _warm_done.wait()
     time.sleep(5)
     print(f'\n[速さ] 測っています（{_PAYLOAD["width"]}x{_PAYLOAD["height"]}・{_PAYLOAD["steps"]}ステップ'
           f'{"・Hires " + str(_PAYLOAD["hr_scale"]) + "倍" if _PAYLOAD["enable_hr"] else ""}）。'
@@ -261,6 +261,49 @@ def _bench():
 #   測定中に画面から生成すると2枚ぶんメモリを使い、止まる原因になるため
 if bool(_opt('速さを測る', False)):
     threading.Thread(target=_bench, daemon=True).start()
+
+
+_warm_done = threading.Event()
+_share_url = [None]
+_link_lock = threading.Lock()
+_link_shown = [False]
+
+
+def _show_share_link():
+    """リンクは「モデルの読み込みが終わった後」に1回だけ出す"""
+    with _link_lock:
+        if _link_shown[0] or not _share_url[0] or not _warm_done.is_set():
+            return
+        _link_shown[0] = True
+    print('\n' + '=' * 54)
+    print('  ★ Forge Neo（試験）はこちらから開いてください')
+    print(f'  {_share_url[0]}')
+    print('  モデルは読み込み済みなので、Generate を押すとすぐ作り始めます')
+    print('=' * 54 + '\n', flush=True)
+
+
+def _warmup():
+    """★2026-12-09i：最初の Generate でモデルの読み込み（4〜5分）が始まり、画面が固まって見えた。
+    起動したら先に小さい絵を1枚作ってモデルを読み込み、終わってからリンクを出す"""
+    _ready.wait()
+    time.sleep(3)
+    print('[準備] モデルを読み込んでいます（4〜5分）。終わるとリンクが出ます…', flush=True)
+    t = time.time()
+    try:
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{_port[0]}/sdapi/v1/txt2img',
+            data=json.dumps({'prompt': 'test', 'width': 512, 'height': 512, 'steps': 1,
+                             'enable_hr': False, 'save_images': False, 'send_images': False}).encode(),
+            headers={'Content-Type': 'application/json'})
+        urllib.request.urlopen(req, timeout=1800).read()
+        print(f'[準備] モデルの読み込みが終わりました（{_fmt(time.time() - t)}）', flush=True)
+    except Exception as e:
+        print(f'[準備] 先読みに失敗しました（{e}）。リンクは出すので、最初の1枚は時間がかかります', flush=True)
+    _warm_done.set()
+    _show_share_link()
+
+
+threading.Thread(target=_warmup, daemon=True).start()
 
 
 def _mem_watch():
@@ -315,7 +358,10 @@ for _raw in _p.stdout:
     _line = _raw.split('\r')[-1] if '\r' in _raw else _raw
     if _PROGRESS_RE.search(_line):
         continue
-    if _lines < 3000 or re.search(r'(Error|Traceback|Exception|gradio\.live)', _line):
+    # gradio.live の生の行は出さない（読み込み前に開いて固まって見えるのを防ぐ。リンクは読み込み後に出す）
+    if 'gradio.live' in _line:
+        pass
+    elif _lines < 3000 or re.search(r'(Error|Traceback|Exception)', _line):
         print(_line, end='' if _line.endswith('\n') else '\n')
         _lines += 1
     if 'Running on local URL' in _line and not _ready.is_set():
@@ -323,16 +369,13 @@ for _raw in _p.stdout:
         if _m:
             _port[0] = int(_m.group(1))
         print(f'[4/4] 起動しました（ここまで {_fmt(time.time() - _T0)}）', flush=True)
-        print('  ※最初の1枚だけ、モデルの読み込みで4〜5分かかります。2枚目からは1枚約1分です', flush=True)
         _ready.set()
     if 'gradio.live' in _line and not _shown:
         _u = [w for w in _line.split() if 'gradio.live' in w]
         if _u:
             _shown = True
-            print('\n' + '=' * 54)
-            print('  ★ Forge Neo（試験）はこちらから開いてください')
-            print(f'  {_u[0].rstrip(chr(34) + chr(39) + ",")}')
-            print('=' * 54 + '\n', flush=True)
+            _share_url[0] = _u[0].rstrip(chr(34) + chr(39) + ",")
+            _show_share_link()
 _rc = _p.wait()
 if _ready.is_set():
     print(f'\n⚠️ Forge Neo が止まりました（終了コード {_rc}）。'
