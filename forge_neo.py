@@ -11,7 +11,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request
 
-FORGE_NEO_VERSION = '2026-12-10a'
+FORGE_NEO_VERSION = '2026-12-11a'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -280,6 +280,26 @@ for _k, _v in _old.items():
 #   Forge Neo は「UIの種類（sd/xl/flux）」ごとの設定が、Steps・CFG・サイズ・サンプラーを上書きする。
 #   いつものモデルは SDXL 系なので「xl」を選んだ状態にし、その xl の値をいつもの設定にする
 _ckpt = _cfg.get('sd_model_checkpoint')
+
+
+def _preread_model():
+    """★2026-12-11：モデル（約7GB）はドライブから読むので、最初の読み込みに4〜5分かかる。
+    部品の準備（6〜7分）と同時に、先にファイルを読んでおく（2回目からは手元の写しから速く読める）"""
+    _mdir = os.path.join(WEBUI_DIR, 'models', 'Stable-diffusion')
+    _f = os.path.join(_mdir, _ckpt) if _ckpt else ''
+    if not (_f and os.path.isfile(_f)):
+        return
+    t = time.time()
+    try:
+        with open(_f, 'rb') as fh:
+            while fh.read(64 * 1024 * 1024):
+                pass
+        _log(f'モデルのファイルを先に読みました（{_fmt(time.time() - t)}）')
+    except Exception as e:
+        _log(f'モデルの先読みに失敗：{e}')
+
+
+threading.Thread(target=_preread_model, daemon=True).start()
 _cfg.update({
     'forge_preset': 'xl',
     'xl_t2i_sampler': _opt('DEF_SAMPLER', 'DPM++ 2M'),
@@ -388,19 +408,38 @@ def _warmup():
     """★2026-12-09i：最初の Generate でモデルの読み込み（4〜5分）が始まり、画面が固まって見えた。
     起動したら先に小さい絵を1枚作ってモデルを読み込み、終わってからリンクを出す"""
     _ready.wait()
-    time.sleep(3)
+    # ★2026-12-11：「Running on local URL」が出た直後は、絵を作る入口（API）がまだ用意されていない
+    #   （リンクを作った後に用意される）。すぐ送ると数秒で断られ、モデルを読まないままリンクを出していた。
+    #   入口が返事をするまで待ってから送る（最大5分）
+    for _i in range(100):
+        try:
+            urllib.request.urlopen(f'http://127.0.0.1:{_port[0]}/sdapi/v1/samplers', timeout=10).read()
+            break
+        except Exception:
+            time.sleep(3)
     print('[準備] モデルを読み込んでいます（4〜5分）。終わるとリンクが出ます…', flush=True)
     t = time.time()
     try:
         req = urllib.request.Request(
             f'http://127.0.0.1:{_port[0]}/sdapi/v1/txt2img',
+            # ★2026-12-11：サンプラーを書かないと「Sampler not found」で数秒で断られ、
+            #   モデルを読まないままリンクを出していた（12/09〜11の記録で、リンクは毎回「本体が起動」の4秒後・
+            #   GPU は 107MB のまま＝読み込んでいない）。サンプラーを書いて送る（モデルは設定で選んだもの）
             data=json.dumps({'prompt': 'test', 'width': 512, 'height': 512, 'steps': 1,
+                             'sampler_name': 'Euler', 'scheduler': 'Automatic',
                              'enable_hr': False, 'save_images': False, 'send_images': False}).encode(),
             headers={'Content-Type': 'application/json'})
         urllib.request.urlopen(req, timeout=1800).read()
         print(f'[準備] モデルの読み込みが終わりました（{_fmt(time.time() - t)}）', flush=True)
+        _log(f'モデルの読み込みが終わりました（{_fmt(time.time() - t)}）')
     except Exception as e:
-        print(f'[準備] 先読みに失敗しました（{e}）。リンクは出すので、最初の1枚は時間がかかります', flush=True)
+        _detail = ''
+        try:
+            _detail = e.read().decode('utf-8', 'replace')[:300]   # 断られた理由（記録に残す）
+        except Exception:
+            pass
+        print(f'[準備] 先読みに失敗しました（{e} {_detail}）。リンクは出すので、最初の1枚は時間がかかります', flush=True)
+        _log(f'先読みに失敗：{e} {_detail}')
     _warm_done.set()
     _show_share_link()
 
