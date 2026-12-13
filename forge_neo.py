@@ -9,9 +9,9 @@
 #   forge_test.py は試験用の入口で、中身はこのファイルを取ってきて動かすだけ
 # ★IPythonのマジック（!・%）は書かない。python3 -m py_compile で検算できる状態を保つ
 # ============================================================
-import os, re, json, time, shutil, subprocess, threading, urllib.request
+import os, re, json, time, shutil, subprocess, threading, urllib.request, urllib.error
 
-FORGE_NEO_VERSION = '2026-12-11a'
+FORGE_NEO_VERSION = '2026-12-13a'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -380,40 +380,117 @@ try:
 except Exception:
     pass
 
-_ready = threading.Event()
+# ===== 起動（見張り付き） =====
+#   ★2026-12-13：「止まらず動かし続ける」ための見張り。
+#   ①本体が途中で落ちても自動で立ち上げ直す（メモリ不足で止められた時・画面の「再起動」を押した時も）
+#   ②共有リンクが途中で切れたら、予備のリンクを作って出し直す（本体は動いているのに画面が開けなくなる）
+#   ③止まった時に原因が分かるよう、5分ごとの記録に「最後に画像を保存してからの時間」も書く
+_PROGRESS_RE = re.compile(r'\d+%\|')
+_MAX_RESTART = 3
+_AUTO_RESTART = bool(_opt('自動で立ち上げ直す', True))
 
 
-_warm_done = threading.Event()
-_share_url = [None]
-_link_lock = threading.Lock()
-_link_shown = [False]
+class _Run:
+    """1回の起動ぶんの状態。立ち上げ直した時に、前の回の見張りが今の回の表示を邪魔しないよう分けて持つ"""
+
+    def __init__(self, n):
+        self.n = n                       # 0＝最初の起動／1以上＝立ち上げ直した回数
+        self.ready = threading.Event()   # 本体が起動した
+        self.warm_done = threading.Event()   # モデルの読み込みが終わった
+        self.url = None                  # いま使えるリンク
+        self.link_shown = False
+        self.lock = threading.Lock()
+        self.port = 7860
+        self.cf_proc = None              # 予備のリンク（Cloudflare）
+        self.ended = False               # 本体が止まった（見張りはこれで終わる）
 
 
-def _show_share_link():
+_CUR = [None]
+
+
+def _alive(run):
+    return _CUR[0] is run and not run.ended
+
+
+def _reachable(url):
+    """リンクが開けるか。つながらない・サーバー側のエラー（5xx）だけを「切れた」とみなす"""
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=20).read(1)
+        return True
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except Exception:
+        return False
+
+
+def _show_share_link(run):
     """リンクは「モデルの読み込みが終わった後」に1回だけ出す"""
-    with _link_lock:
-        if _link_shown[0] or not _share_url[0] or not _warm_done.is_set():
+    with run.lock:
+        if run.link_shown or not run.url or not run.warm_done.is_set() or not _alive(run):
             return
-        _link_shown[0] = True
+        run.link_shown = True
     print('\n' + '=' * 54)
     print('  ★ Forge Neo はこちらから開いてください')
-    print(f'  {_share_url[0]}')
+    print(f'  {run.url}')
     print('  モデルは読み込み済みなので、Generate を押すとすぐ作り始めます')
+    if run.n > 0:
+        print(f'  ※自動で立ち上げ直した（{run.n}回目）ので、前のリンクと画面は使えません。')
+        print('    この新しいリンクを開いて、Generate を押し直してください')
     print('  ※このColabのタブは閉じないでください（閉じると切れることがあります）')
     print('=' * 54 + '\n', flush=True)
     _log(f'リンクが出ました（起動から {_fmt(time.time() - _T0)}）')
 
 
-def _warmup():
+def _start_cf(run):
+    """Cloudflare で予備のリンクを作って run.url にする。作れたら True"""
+    _bin = '/content/cloudflared'
+    if not os.path.exists(_bin):
+        if sh(f'curl -sfL -o {_bin} https://github.com/cloudflare/cloudflared/releases/latest/download/'
+              f'cloudflared-linux-amd64 && chmod +x {_bin}', quiet=True) != 0:
+            return False
+    _old = run.cf_proc
+    if _old is not None and _old.poll() is None:
+        try:
+            _old.terminate()
+        except Exception:
+            pass
+    try:
+        _cp = subprocess.Popen([_bin, 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{run.port}'],
+                               text=True, bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except Exception:
+        return False
+    run.cf_proc = _cp
+    _found = threading.Event()
+    _box = []
+
+    def _read():
+        for _l in _cp.stdout:      # 最後まで読み捨てる（止めるとトンネルが止まる）
+            _m = re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', _l)
+            if _m and not _box:
+                _box.append(_m.group(0))
+                _found.set()
+
+    threading.Thread(target=_read, daemon=True).start()
+    if not _found.wait(120):
+        return False
+    run.url = _box[0]
+    return True
+
+
+def _warmup(run):
     """★2026-12-09i：最初の Generate でモデルの読み込み（4〜5分）が始まり、画面が固まって見えた。
     起動したら先に小さい絵を1枚作ってモデルを読み込み、終わってからリンクを出す"""
-    _ready.wait()
+    while not run.ready.wait(5):
+        if not _alive(run):
+            return
     # ★2026-12-11：「Running on local URL」が出た直後は、絵を作る入口（API）がまだ用意されていない
     #   （リンクを作った後に用意される）。すぐ送ると数秒で断られ、モデルを読まないままリンクを出していた。
     #   入口が返事をするまで待ってから送る（最大5分）
     for _i in range(100):
+        if not _alive(run):
+            return
         try:
-            urllib.request.urlopen(f'http://127.0.0.1:{_port[0]}/sdapi/v1/samplers', timeout=10).read()
+            urllib.request.urlopen(f'http://127.0.0.1:{run.port}/sdapi/v1/samplers', timeout=10).read()
             break
         except Exception:
             time.sleep(3)
@@ -421,10 +498,9 @@ def _warmup():
     t = time.time()
     try:
         req = urllib.request.Request(
-            f'http://127.0.0.1:{_port[0]}/sdapi/v1/txt2img',
+            f'http://127.0.0.1:{run.port}/sdapi/v1/txt2img',
             # ★2026-12-11：サンプラーを書かないと「Sampler not found」で数秒で断られ、
-            #   モデルを読まないままリンクを出していた（12/09〜11の記録で、リンクは毎回「本体が起動」の4秒後・
-            #   GPU は 107MB のまま＝読み込んでいない）。サンプラーを書いて送る（モデルは設定で選んだもの）
+            #   モデルを読まないままリンクを出していた。サンプラーを書いて送る（モデルは設定で選んだもの）
             data=json.dumps({'prompt': 'test', 'width': 512, 'height': 512, 'steps': 1,
                              'sampler_name': 'Euler', 'scheduler': 'Automatic',
                              'enable_hr': False, 'save_images': False, 'send_images': False}).encode(),
@@ -440,14 +516,68 @@ def _warmup():
             pass
         print(f'[準備] 先読みに失敗しました（{e} {_detail}）。リンクは出すので、最初の1枚は時間がかかります', flush=True)
         _log(f'先読みに失敗：{e} {_detail}')
-    _warm_done.set()
-    _show_share_link()
+    run.warm_done.set()
+    _show_share_link(run)
 
 
-threading.Thread(target=_warmup, daemon=True).start()
+def _backup_tunnel(run):
+    """★今の起動（setup.py）と同じ予備のリンク。gradio.live のリンクが出ないまま
+    黙って待ち続けることがある（2026-12-04）。本体が起動して3分たっても出なければ、
+    別のサービス（Cloudflare）で外から開ける道を作る"""
+    while not run.ready.wait(5):
+        if not _alive(run):
+            return
+    _deadline = time.time() + 180
+    while time.time() < _deadline and _alive(run):
+        if run.url:
+            return
+        time.sleep(5)
+    if run.url or not _alive(run):
+        return
+    print('\n【注意】3分待っても gradio.live のリンクが出ないので、予備のリンクを作ります（1分ほど）…', flush=True)
+    if _start_cf(run):
+        _show_share_link(run)
+    else:
+        print('【注意】予備のリンクを作れませんでした。セルを止めて、もう一度▶を押してください', flush=True)
+
+
+def _link_watch(run):
+    """★2026-12-13：リンクを出した後も1分ごとに開けるか調べる。本体は動いているのに
+    共有リンクだけ切れる（ブラウザ側は「止まった」ように見える）ことへの備え。
+    3回続けて開けなかったら、Cloudflare の新しいリンクを作って出し直す"""
+    while not run.ready.wait(5):
+        if not _alive(run):
+            return
+    _bad = 0
+    while _alive(run):
+        time.sleep(60)
+        if not _alive(run):
+            return
+        if not (run.link_shown and run.url):
+            continue
+        if _reachable(run.url):
+            _bad = 0
+            continue
+        _bad += 1
+        if _bad < 3:
+            continue
+        _bad = 0
+        _log(f'共有リンクが開けなくなりました：{run.url}')
+        print('\n【注意】共有リンクが開けなくなったので、新しいリンクを作ります（1分ほど）…', flush=True)
+        if _start_cf(run) and _alive(run):
+            _log(f'新しいリンクを作りました：{run.url}')
+            print('\n' + '=' * 54)
+            print('  ★ リンクが切れたので、新しいリンクを作りました。こちらを開き直してください')
+            print(f'  {run.url}')
+            print('  ※画面を開き直して、続きの Generate を押してください')
+            print('=' * 54 + '\n', flush=True)
+        else:
+            _log('新しいリンクを作れませんでした')
+            print('【注意】新しいリンクを作れませんでした。1分後にもう一度試します', flush=True)
 
 
 _n_saved = [0]
+_last_saved = [time.time()]
 
 
 def _save_watch():
@@ -472,6 +602,7 @@ def _save_watch():
                         continue
                     _seen.add(fp)
                     _n_saved[0] += 1
+                    _last_saved[0] = time.time()
                     if fp.startswith('/content/drive/'):
                         print(f'[保存] ドライブに保存しました：{fp.replace("/content/drive/", "")}', flush=True)
                     else:
@@ -485,7 +616,9 @@ _n_mem = [0]
 
 
 def _mem_watch():
-    """★2026-12-09f：止まった時に「メモリ不足だったか」を後から分かるよう、30秒ごとに残りを出す"""
+    """★2026-12-09f：止まった時に「メモリ不足だったか」を後から分かるよう、30秒ごとに残りを出す
+    ★2026-12-13：ドライブの記録（5分に1回）に「最後に画像を保存してからの時間」も書く
+    （止まった時刻と、止まる前に作れていた枚数が、後から分かる）"""
     while True:
         time.sleep(30)
         try:
@@ -496,7 +629,9 @@ def _mem_watch():
             print(f'[メモリ] 本体 {ram} MB ／ GPU {gpu} MB', flush=True)
             _n_mem[0] += 1
             if _n_mem[0] % 10 == 0:   # ドライブの記録は5分に1回（書きすぎない）
-                _log(f'[メモリ] 本体 {ram} MB ／ GPU {gpu} MB ／ この起動で保存 {_n_saved[0]}枚')
+                _since = int((time.time() - _last_saved[0]) // 60)
+                _log(f'[メモリ] 本体 {ram} MB ／ GPU {gpu} MB ／ この起動で保存 {_n_saved[0]}枚'
+                     f'（最後の保存から {_since}分）')
         except Exception:
             pass
 
@@ -523,89 +658,97 @@ _args = [
     '--embeddings-dir', os.path.join(WEBUI_DIR, 'embeddings'),
 ]
 _cmd = [VENV_PY, '-u', 'launch.py'] + _args
-_p = subprocess.Popen(_cmd, cwd=FORGE_DIR, env=_env, text=True, bufsize=1,
-                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-# 念のため：それでも「Enterを押して」と聞かれた時に止まらないよう、Enterを先に渡しておく
-try:
-    _p.stdin.write('\n' * 5)
-    _p.stdin.close()
-except Exception:
-    pass
-_PROGRESS_RE = re.compile(r'\d+%\|')
-_port = [7860]
 
 
-def _backup_tunnel():
-    """★今の起動（setup.py）と同じ予備のリンク。gradio.live のリンクが出ないまま
-    黙って待ち続けることがある（2026-12-04）。本体が起動して3分たっても出なければ、
-    別のサービス（Cloudflare）で外から開ける道を作る"""
-    _ready.wait()
-    _deadline = time.time() + 180
-    while time.time() < _deadline:
-        if _share_url[0]:
-            return
-        time.sleep(5)
-    if _share_url[0]:
-        return
-    print('\n【注意】3分待っても gradio.live のリンクが出ないので、予備のリンクを作ります（1分ほど）…', flush=True)
-    _bin = '/content/cloudflared'
-    if not os.path.exists(_bin):
-        if sh(f'curl -sfL -o {_bin} https://github.com/cloudflare/cloudflared/releases/latest/download/'
-              f'cloudflared-linux-amd64 && chmod +x {_bin}', quiet=True) != 0:
-            print('【注意】予備のリンクを作れませんでした。セルを止めて、もう一度▶を押してください', flush=True)
-            return
+def _launch():
+    p = subprocess.Popen(_cmd, cwd=FORGE_DIR, env=_env, text=True, bufsize=1,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # 念のため：それでも「Enterを押して」と聞かれた時に止まらないよう、Enterを先に渡しておく
     try:
-        _cp = subprocess.Popen([_bin, 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{_port[0]}'],
-                               text=True, bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    except Exception as e:
-        print(f'【注意】予備のリンクを作れませんでした（{e}）', flush=True)
-        return
-    globals()['_cloudflared_proc'] = _cp
-    for _l in _cp.stdout:
-        _m = re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', _l)
-        if _m and not _share_url[0]:
-            _share_url[0] = _m.group(0)
-            _show_share_link()
-            # 以降の出力は読み捨てる（止めるとトンネルが止まる）
-
-
-threading.Thread(target=_backup_tunnel, daemon=True).start()
-_shown = False
-_lines = 0
-for _raw in _p.stdout:
-    _line = _raw.split('\r')[-1] if '\r' in _raw else _raw
-    if _PROGRESS_RE.search(_line):
-        continue
-    # gradio.live の生の行は出さない（読み込み前に開いて固まって見えるのを防ぐ。リンクは読み込み後に出す）
-    if 'gradio.live' in _line:
+        p.stdin.write('\n' * 5)
+        p.stdin.close()
+    except Exception:
         pass
-    elif _lines < 3000 or re.search(r'(Error|Traceback|Exception|\[メモリ\]|\[保存\])', _line):
-        print(_line, end='' if _line.endswith('\n') else '\n')
-        _lines += 1
-    if 'Running on local URL' in _line and not _ready.is_set():
-        _m = re.search(r':(\d+)\s*$', _line.strip())
-        if _m:
-            _port[0] = int(_m.group(1))
-        print(f'[5/5] 起動しました（ここまで {_fmt(time.time() - _T0)}）', flush=True)
-        _log(f'本体が起動しました（{_fmt(time.time() - _T0)}）')
-        _ready.set()
-    if 'gradio.live' in _line and not _shown:
-        _u = [w for w in _line.split() if 'gradio.live' in w]
-        if _u:
-            _shown = True
-            _share_url[0] = _u[0].rstrip(chr(34) + chr(39) + ",")
-            _show_share_link()
-_rc = _p.wait()
-_cp = globals().get('_cloudflared_proc')
-if _cp is not None and _cp.poll() is None:
-    _cp.terminate()
-_mem_hint = 'メモリ不足で止められた可能性が高いです。' if _rc in (-9, 137) else ''
-_log(f'Forge Neo が止まりました（終了コード {_rc}）{_mem_hint}')
-print('\n' + '=' * 54)
-if _ready.is_set():
-    print(f'  【停止】Forge Neo が止まりました（終了コード {_rc}）。{_mem_hint}')
-    print('  すぐ上の [メモリ] の行と、赤い文字があればその最後の数行を田口さんに送ってください')
-else:
-    print('  【停止】起動しないまま終了しました')
-    print('  上の赤い文字（エラー）の最後の数行を田口さんに送ってください')
-print('=' * 54)
+    return p
+
+
+def _close_run(run):
+    run.ended = True
+    _cp = run.cf_proc
+    if _cp is not None and _cp.poll() is None:
+        try:
+            _cp.terminate()
+        except Exception:
+            pass
+
+
+_restarts = 0
+_p = None
+_run = None
+try:
+    while True:
+        _run = _Run(_restarts)
+        _CUR[0] = _run
+        for _t in (_warmup, _backup_tunnel, _link_watch):
+            threading.Thread(target=_t, args=(_run,), daemon=True).start()
+        _p = _launch()
+        _shown = False
+        _lines = 0
+        for _raw in _p.stdout:
+            _line = _raw.split('\r')[-1] if '\r' in _raw else _raw
+            if _PROGRESS_RE.search(_line):
+                continue
+            # gradio.live の生の行は出さない（読み込み前に開いて固まって見えるのを防ぐ。リンクは読み込み後に出す）
+            if 'gradio.live' in _line:
+                pass
+            elif _lines < 3000 or re.search(r'(Error|Traceback|Exception|\[メモリ\]|\[保存\])', _line):
+                print(_line, end='' if _line.endswith('\n') else '\n')
+                _lines += 1
+            if 'Running on local URL' in _line and not _run.ready.is_set():
+                _m = re.search(r':(\d+)\s*$', _line.strip())
+                if _m:
+                    _run.port = int(_m.group(1))
+                print(f'[5/5] 起動しました（ここまで {_fmt(time.time() - _T0)}）', flush=True)
+                _log(f'本体が起動しました（{_fmt(time.time() - _T0)}）')
+                _run.ready.set()
+            if 'gradio.live' in _line and not _shown:
+                _u = [w for w in _line.split() if 'gradio.live' in w]
+                if _u:
+                    _shown = True
+                    _run.url = _u[0].rstrip(chr(34) + chr(39) + ",")
+                    _show_share_link(_run)
+        _rc = _p.wait()
+        _up = _run.ready.is_set()
+        _close_run(_run)
+        _mem_hint = 'メモリ不足で止められた可能性が高いです。' if _rc in (-9, 137) else ''
+        _log(f'Forge Neo が止まりました（終了コード {_rc}）{_mem_hint}'
+             f'（この起動で保存 {_n_saved[0]}枚・最後の保存から {int((time.time() - _last_saved[0]) // 60)}分）')
+        print('\n' + '=' * 54)
+        if _up and _AUTO_RESTART and _restarts < _MAX_RESTART:
+            _restarts += 1
+            print(f'  【自動で立ち上げ直します（{_restarts}/{_MAX_RESTART}回目）】Forge Neo が止まりました（終了コード {_rc}）。{_mem_hint}')
+            print('  1〜2分で新しいリンクが出ます。出たら、そのリンクを開いて Generate を押し直してください')
+            print('=' * 54, flush=True)
+            _log(f'自動で立ち上げ直します（{_restarts}/{_MAX_RESTART}回目）')
+            time.sleep(5)
+            continue
+        if _up:
+            print(f'  【停止】Forge Neo が止まりました（終了コード {_rc}）。{_mem_hint}')
+            if _AUTO_RESTART:
+                print(f'  自動の立ち上げ直しを{_MAX_RESTART}回行いましたが、また止まりました')
+            print('  すぐ上の [メモリ] の行と、赤い文字があればその最後の数行を田口さんに送ってください')
+        else:
+            print('  【停止】起動しないまま終了しました')
+            print('  上の赤い文字（エラー）の最後の数行を田口さんに送ってください')
+        print('=' * 54)
+        break
+except BaseException:
+    # セルを止めた時など：本体と予備のリンクを残さない（残すと、もう一度▶を押した時にぶつかる）
+    if _run is not None:
+        _close_run(_run)
+    if _p is not None and _p.poll() is None:
+        try:
+            _p.terminate()
+        except Exception:
+            pass
+    raise

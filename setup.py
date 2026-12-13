@@ -7,7 +7,7 @@
 # 置き場所: https://github.com/akiterupapa-cpu/sd-colab-setup
 # 呼び出し元: ノートブックの1セル目（notebook_cell.py 参照）
 # ============================================================
-SETUP_VERSION = '2026-12-10a'
+SETUP_VERSION = '2026-12-13a'
 
 import os, re, shutil, threading, json, subprocess, time
 
@@ -605,9 +605,14 @@ print("※このセルは動かしたままにしてください。止めると�
 _T_LAUNCH = time.time()
 _launch_cmd = (f'{VENV_PYTHON} -u launch.py --share --enable-insecure-extension-access '
                f'--disable-safe-unpickle --no-half-vae --skip-install')
-_p = subprocess.Popen(_launch_cmd, shell=True, cwd=WEBUI_DIR, text=True, bufsize=1,
-                      env=dict(os.environ, PYTHONUNBUFFERED='1', MPLBACKEND='Agg'),
-                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+def _start_webui():
+    return subprocess.Popen(_launch_cmd, shell=True, cwd=WEBUI_DIR, text=True, bufsize=1,
+                            env=dict(os.environ, PYTHONUNBUFFERED='1', MPLBACKEND='Agg'),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
 # ★出力を垂れ流さない（2026-08-24d）
 #   生成のたびに出る進捗バー（12%|█▌ …）を全部ノートブックに書き込むと、
 #   保存されるファイルが巨大になり、次に開いたとき真っ黒のまま開けなくなる。
@@ -653,6 +658,100 @@ def _show_link(url, label):
     print('=' * 54 + '\n', flush=True)
 
 
+_cur_url = [None]     # いま使えるリンク（見張りが開けるか調べる）
+_gen = [0]            # 起動の回数（立ち上げ直した時、前の回の見張りを終わらせる）
+
+
+def _make_cf():
+    """Cloudflare の予備リンクを作って URL を返す（作れなければ None）。
+    起動直後の予備リンクと、途中でリンクが切れた時の作り直しの両方で使う"""
+    _bin = '/content/cloudflared'
+    if not os.path.exists(_bin):
+        _r = subprocess.run(
+            f'curl -sfL -o {_bin} https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64'
+            f' && chmod +x {_bin}', shell=True, capture_output=True, text=True)
+        if _r.returncode != 0 or not os.path.exists(_bin):
+            return None
+    _old = globals().get('_cloudflared_proc')
+    if _old is not None and _old.poll() is None:
+        try:
+            _old.terminate()
+        except Exception:
+            pass
+    try:
+        _cp = subprocess.Popen([_bin, 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{_local_port[0]}'],
+                               text=True, bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except Exception:
+        return None
+    globals()['_cloudflared_proc'] = _cp
+    _found = threading.Event()
+    _box = []
+
+    def _read():
+        for _l in _cp.stdout:      # 最後まで読み捨てる（止めるとトンネルが止まる）
+            _m = re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', _l)
+            if _m and not _box:
+                _box.append(_m.group(0))
+                _found.set()
+
+    threading.Thread(target=_read, daemon=True).start()
+    return _box[0] if _found.wait(120) else None
+
+
+def _reachable(url):
+    """リンクが開けるか。つながらない・サーバー側のエラー（5xx）だけを「切れた」とみなす"""
+    import urllib.request, urllib.error
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=20).read(1)
+        return True
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except Exception:
+        return False
+
+
+def _slog(line):
+    try:
+        jst = time.strftime('%m/%d %H:%M', time.gmtime(time.time() + 9 * 3600))
+        with open(SESSION_LOG, 'a', encoding='utf-8') as _lf:
+            _lf.write(f'{jst}  {line}\n')
+    except Exception:
+        pass
+
+
+def _link_watch(gen):
+    """★2026-12-13：リンクを出した後も1分ごとに開けるか調べる。本体は動いているのに
+    共有リンクだけ切れる（ブラウザ側は「止まった」ように見える）ことへの備え。
+    3回続けて開けなかったら、Cloudflare の新しいリンクを作って出し直す"""
+    _bad = 0
+    while _gen[0] == gen:
+        time.sleep(60)
+        if _gen[0] != gen:
+            return
+        _u = _cur_url[0]
+        if not _u:
+            continue
+        if _reachable(_u):
+            _bad = 0
+            continue
+        _bad += 1
+        if _bad < 3:
+            continue
+        _bad = 0
+        _slog(f'[監視] 共有リンクが開けなくなりました：{_u}')
+        print('\n⚠️ 共有リンクが開けなくなったので、新しいリンクを作ります（1分ほど）…', flush=True)
+        _n = _make_cf()
+        if _n and _gen[0] == gen:
+            global _backup_url
+            _backup_url = _n
+            _cur_url[0] = _n
+            _slog(f'[監視] 新しいリンクを作りました：{_n}')
+            _show_link(_n, '（リンクが切れたので作り直しました。画面を開き直してください）')
+        else:
+            _slog('[監視] 新しいリンクを作れませんでした')
+            print('⚠️ 新しいリンクを作れませんでした。1分後にもう一度試します', flush=True)
+
+
 _BACKUP_WAIT = 180   # 本体が起動してから、gradio.live のリンクをこの秒数だけ待つ
 
 
@@ -673,69 +772,107 @@ def _backup_tunnel():
     if _shown or _local_seen is not _ev:
         return
     print(f'\n⚠️ {_BACKUP_WAIT // 60}分待っても gradio.live のリンクが出ないので、予備のリンクを作ります（1分ほど）…', flush=True)
-    _bin = '/content/cloudflared'
-    if not os.path.exists(_bin):
-        _r = subprocess.run(
-            f'curl -sfL -o {_bin} https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64'
-            f' && chmod +x {_bin}', shell=True, capture_output=True, text=True)
-        if _r.returncode != 0 or not os.path.exists(_bin):
-            print('⚠️ 予備のリンク用の道具を取得できませんでした。セルを止めて、もう一度実行してください。', flush=True)
-            return
-    try:
-        _cp = subprocess.Popen([_bin, 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{_local_port[0]}'],
-                               text=True, bufsize=1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    except Exception as e:
-        print(f'⚠️ 予備のリンクを作れませんでした（{e}）', flush=True)
+    _u = _make_cf()
+    if _u is None:
+        print('⚠️ 予備のリンクを作れませんでした。セルを止めて、もう一度実行してください。', flush=True)
         return
-    globals()['_cloudflared_proc'] = _cp
-    _t_start = time.time()
-    for _l in _cp.stdout:
-        _m = re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', _l)
-        if _m and _backup_url is None:
-            _backup_url = _m.group(0)
-            _show_link(_backup_url, '（予備のリンク）')
-            _print_timing('予備のリンクが出るまで')
-            # 以降の出力は読み捨てる（止めるとパイプが詰まってトンネルが止まる）
-        elif _backup_url is None and time.time() - _t_start > 120:
-            print('⚠️ 予備のリンクも作れませんでした。セルを止めて、もう一度実行してください。', flush=True)
-            _t_start = float('inf')
+    _backup_url = _u
+    _cur_url[0] = _u
+    _show_link(_u, '（予備のリンク）')
+    _print_timing('予備のリンクが出るまで')
 
 
-threading.Thread(target=_backup_tunnel, daemon=True).start()
-_printed = 0
-_skipped = 0
-for _raw in _p.stdout:
-    # 進捗バーは \r で上書きされる。最後の状態だけ見ればよい
-    _line = _raw.split('\r')[-1] if '\r' in _raw else _raw
-    if _PROGRESS_RE.search(_line):
-        _skipped += 1
-        continue
-    if _printed >= _MAX_LINES and not _IMPORTANT_RE.search(_line):
-        _skipped += 1
-        if _skipped % 2000 == 0:
-            print(f'…（出力が多いため省略中：{_skipped}行。エラーと監視は必ず表示します）', flush=True)
-        continue
-    print(_line, end='' if _line.endswith('\n') else '\n')
-    _printed += 1
-    # ★区切りの記録（行の中身は WebUI 1.10 の表示に合わせている）
-    if 'weights' not in _marks and _line.startswith('Loading weights'):
-        _marks['weights'] = time.time()
-    if not _local_seen.is_set() and 'Running on local URL' in _line:
-        _mp = re.search(r':(\d+)\s*$', _line.strip())
-        if _mp:
-            _local_port[0] = int(_mp.group(1))
-        _marks['local'] = time.time()
-        _local_seen.set()
-    if 'model' not in _marks and _line.startswith('Model loaded in'):
-        _marks['model'] = time.time()
-        _print_timing('モデルの読み込みまで')
-    if 'gradio.live' in _line and not _shown:
-        _url = [w for w in _line.split() if 'gradio.live' in w]
-        if _url:
-            _shown = True
-            _show_link(_url[0].rstrip(chr(34) + chr(39) + ","), '')
-            _print_timing('リンクが出るまで')
-_p.wait()
+_AUTO_RESTART = bool(_opt('自動で立ち上げ直す', True))
+_MAX_RESTART = 3
+_restarts = 0
+_p = None
+try:
+    while True:
+        # ★2026-12-13：本体が途中で落ちても、自動で立ち上げ直す（メモリ不足で止められた時・画面の「再起動」を押した時も）。
+        #   起動できないまま終わった時は繰り返さない（部品の問題なので、やり直しても同じ）
+        _gen[0] += 1
+        _T_LAUNCH = time.time()
+        _shown = False
+        _backup_url = None
+        _marks = {}
+        _cur_url[0] = None
+        _local_seen = threading.Event()
+        _p = _start_webui()
+        threading.Thread(target=_backup_tunnel, daemon=True).start()
+        threading.Thread(target=_link_watch, args=(_gen[0],), daemon=True).start()
+        _printed = 0
+        _skipped = 0
+        for _raw in _p.stdout:
+            # 進捗バーは \r で上書きされる。最後の状態だけ見ればよい
+            _line = _raw.split('\r')[-1] if '\r' in _raw else _raw
+            if _PROGRESS_RE.search(_line):
+                _skipped += 1
+                continue
+            if _printed >= _MAX_LINES and not _IMPORTANT_RE.search(_line):
+                _skipped += 1
+                if _skipped % 2000 == 0:
+                    print(f'…（出力が多いため省略中：{_skipped}行。エラーと監視は必ず表示します）', flush=True)
+                continue
+            print(_line, end='' if _line.endswith('\n') else '\n')
+            _printed += 1
+            # ★区切りの記録（行の中身は WebUI 1.10 の表示に合わせている）
+            if 'weights' not in _marks and _line.startswith('Loading weights'):
+                _marks['weights'] = time.time()
+            if not _local_seen.is_set() and 'Running on local URL' in _line:
+                _mp = re.search(r':(\d+)\s*$', _line.strip())
+                if _mp:
+                    _local_port[0] = int(_mp.group(1))
+                _marks['local'] = time.time()
+                _local_seen.set()
+            if 'model' not in _marks and _line.startswith('Model loaded in'):
+                _marks['model'] = time.time()
+                _print_timing('モデルの読み込みまで')
+            if 'gradio.live' in _line and not _shown:
+                _url = [w for w in _line.split() if 'gradio.live' in w]
+                if _url:
+                    _shown = True
+                    _cur_url[0] = _url[0].rstrip(chr(34) + chr(39) + ",")
+                    _show_link(_cur_url[0], '')
+                    _print_timing('リンクが出るまで')
+        _rc = _p.wait()
+        _up = _local_seen.is_set()
+        _gen[0] += 1   # この回の見張りを終わらせる
+        _cp = globals().get('_cloudflared_proc')
+        if _cp is not None and _cp.poll() is None:
+            _cp.terminate()   # 本体が止まったら予備のリンクも閉じる
+        _hint = 'メモリ不足で止められた可能性が高いです。' if _rc in (-9, 137) else ''
+        _slog(f'[監視] 本体が止まりました（終了コード {_rc}）{_hint}')
+        if _up and _AUTO_RESTART and _restarts < _MAX_RESTART:
+            _restarts += 1
+            print('\n' + '=' * 54)
+            print(f'  ⚠️ 本体が止まりました（終了コード {_rc}）。{_hint}')
+            print(f'  自動で立ち上げ直します（{_restarts}/{_MAX_RESTART}回目）。1〜2分で新しいリンクが出ます。')
+            print('  出たら、そのリンクを開き直して Generate を押し直してください')
+            print('=' * 54, flush=True)
+            _slog(f'[監視] 自動で立ち上げ直します（{_restarts}/{_MAX_RESTART}回目）')
+            time.sleep(5)
+            continue
+        if _up:
+            print('\n' + '=' * 54)
+            print(f'  【停止】本体が止まりました（終了コード {_rc}）。{_hint}')
+            if _AUTO_RESTART:
+                print(f'  自動の立ち上げ直しを{_MAX_RESTART}回行いましたが、また止まりました')
+            print('  すぐ上の [監視] の行と、赤い文字があればその最後の数行を田口さんに送ってください')
+            print('=' * 54)
+        break
+except BaseException:
+    # セルを止めた時など：本体と予備のリンクを残さない（残すと、もう一度▶を押した時にぶつかる）
+    _gen[0] += 1
+    if _p is not None and _p.poll() is None:
+        try:
+            subprocess.run(f'pkill -P {_p.pid}', shell=True)
+            _p.terminate()
+        except Exception:
+            pass
+    _cp = globals().get('_cloudflared_proc')
+    if _cp is not None and _cp.poll() is None:
+        _cp.terminate()
+    raise
 
 # ★リンクが出ないまま終わった＝失敗。黙って終わらせず、何が起きたかを必ず出す
 #   （2026-08-19c：エラーが出ているのに「アドレスが出ない」としか分からず、
