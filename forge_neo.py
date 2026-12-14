@@ -11,7 +11,7 @@
 # ============================================================
 import os, re, json, time, shutil, subprocess, threading, urllib.request, urllib.error
 
-FORGE_NEO_VERSION = '2026-12-13a'
+FORGE_NEO_VERSION = '2026-12-14a'
 FORGE_REPO = 'https://github.com/Haoming02/sd-webui-forge-classic'
 FORGE_COMMIT = '3e6168c3ccf13c5dd66efd31570ee3f4313f2eb4'   # 2026-12-06 の版で固定（中身の差し替えを防ぐ）
 FORGE_DIR = '/content/forge-neo'
@@ -423,12 +423,16 @@ def _reachable(url):
         return False
 
 
+_LINK_NOW = [None]   # ★2026-12-14：いま使えるリンク（5分ごとに画面の一番下へ出し直す）
+
+
 def _show_share_link(run):
     """リンクは「モデルの読み込みが終わった後」に1回だけ出す"""
     with run.lock:
         if run.link_shown or not run.url or not run.warm_done.is_set() or not _alive(run):
             return
         run.link_shown = True
+        _LINK_NOW[0] = run.url
     print('\n' + '=' * 54)
     print('  ★ Forge Neo はこちらから開いてください')
     print(f'  {run.url}')
@@ -566,6 +570,7 @@ def _link_watch(run):
         print('\n【注意】共有リンクが開けなくなったので、新しいリンクを作ります（1分ほど）…', flush=True)
         if _start_cf(run) and _alive(run):
             _log(f'新しいリンクを作りました：{run.url}')
+            _LINK_NOW[0] = run.url
             print('\n' + '=' * 54)
             print('  ★ リンクが切れたので、新しいリンクを作りました。こちらを開き直してください')
             print(f'  {run.url}')
@@ -616,9 +621,12 @@ _n_mem = [0]
 
 
 def _mem_watch():
-    """★2026-12-09f：止まった時に「メモリ不足だったか」を後から分かるよう、30秒ごとに残りを出す
+    """★2026-12-09f：止まった時に「メモリ不足だったか」を後から分かるよう、残りを記録する
     ★2026-12-13：ドライブの記録（5分に1回）に「最後に画像を保存してからの時間」も書く
-    （止まった時刻と、止まる前に作れていた枚数が、後から分かる）"""
+    ★2026-12-14：「リンクがどれか探している」と言われた。30秒ごとの[メモリ]行が画面を埋め、
+    リンクが上へ流れていた。画面へ出すのは「100MB以上動いた時」と「5分に1回」だけにし、
+    5分に1回は開くリンクも一番下へ出し直す（ドライブの記録は今まで通り5分に1回）"""
+    _last = [None, None]
     while True:
         time.sleep(30)
         try:
@@ -626,9 +634,21 @@ def _mem_watch():
                                  capture_output=True, text=True).stdout.strip()
             gpu = subprocess.run('nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits',
                                  shell=True, capture_output=True, text=True).stdout.strip().replace(', ', '/')
-            print(f'[メモリ] 本体 {ram} MB ／ GPU {gpu} MB', flush=True)
             _n_mem[0] += 1
-            if _n_mem[0] % 10 == 0:   # ドライブの記録は5分に1回（書きすぎない）
+            _five = _n_mem[0] % 10 == 0
+            try:
+                _r = int(ram.split('/')[0])
+                _g = int(gpu.split('/')[0])
+            except Exception:
+                _r = _g = None
+            _moved = (_last[0] is None or _r is None
+                      or abs(_r - _last[0]) >= 100 or abs(_g - _last[1]) >= 100)
+            if _moved or _five:
+                print(f'[メモリ] 本体 {ram} MB ／ GPU {gpu} MB', flush=True)
+                _last[0], _last[1] = _r, _g
+            if _five:
+                if _LINK_NOW[0]:
+                    print(f'★ 開くリンク（5分ごとに出し直しています）：{_LINK_NOW[0]}', flush=True)
                 _since = int((time.time() - _last_saved[0]) // 60)
                 _log(f'[メモリ] 本体 {ram} MB ／ GPU {gpu} MB ／ この起動で保存 {_n_saved[0]}枚'
                      f'（最後の保存から {_since}分）')

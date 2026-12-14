@@ -7,7 +7,7 @@
 # 置き場所: https://github.com/akiterupapa-cpu/sd-colab-setup
 # 呼び出し元: ノートブックの1セル目（notebook_cell.py 参照）
 # ============================================================
-SETUP_VERSION = '2026-12-13a'
+SETUP_VERSION = '2026-12-14a'
 
 import os, re, shutil, threading, json, subprocess, time
 
@@ -89,6 +89,7 @@ def _start_resource_watch(interval=60):
     _t0 = time.time()
 
     def _loop():
+        _tick = 0
         while True:
             try:
                 mem = {}
@@ -124,6 +125,11 @@ def _start_resource_watch(interval=60):
                 line = (f'起動から{elapsed}{imgs}  RAM {used:.1f}/{total:.1f}GB({pct:.0f}%)  '
                         f'ローカル空き {local_free:.1f}GB  ドライブ {drive}{warn}')
                 print(f'[監視] {line}', flush=True)
+                # ★2026-12-14：[監視]行で開くリンクが上へ流れ「どれを開くか探す」と言われた。5回に1回、一番下へ出し直す
+                _tick += 1
+                _cu = globals().get('_cur_url')
+                if _tick % 5 == 0 and _cu and _cu[0]:
+                    print(f'★ 開くリンク（定期的に出し直しています）：{_cu[0]}', flush=True)
                 # ★ドライブにも残す。セッションが死ぬと画面の出力ごと消えてしまい、
                 #   「何分で・どういう状態で落ちたか」が分からなくなるため（2026-08-27b）
                 try:
